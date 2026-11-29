@@ -1,7 +1,15 @@
-//! Background worker that owns the vCenter session.
+//! Background worker that owns the vCenter sessions.
 //!
 //! The UI thread sends [`Command`]s over a channel; the worker runs them on a Tokio runtime and
 //! reports back through the `post` callback with [`UiEvent`]s.
+//!
+//! # Multiple vCenters
+//!
+//! Each connected vCenter has its own [`Session`] (VIM + tagging REST), keyed by its normalized,
+//! lower-cased host name. Managed object ids such as `snapshot-45` are only unique *within* one
+//! vCenter, so everything that identifies a snapshot outside this module uses
+//! [`SnapshotEntry::key`] (`<host>/<snapshot id>`), and every job carries the host it belongs to.
+//! Logins run as background tasks so one slow or unreachable vCenter never blocks another.
 //!
 //! # Session expiry
 //!
@@ -13,8 +21,8 @@
 //! user has signed in again (or disconnected) and retries with the new connection. Removal tasks
 //! already running keep running on vCenter, and their progress is picked up again afterwards.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +54,11 @@ vim_retrievable!(
 /// One snapshot, flattened out of a VM's snapshot tree.
 #[derive(Clone, Debug)]
 pub struct SnapshotEntry {
+    /// The vCenter this snapshot lives on (normalized host, as used for the connection).
+    pub vc: String,
+    /// Globally unique identity: `<vc>/<snap_id>`. Use this, never `snap_id` alone, to identify
+    /// a snapshot: ids are only unique within one vCenter.
+    pub key: String,
     pub vm_id: String,
     pub vm_name: String,
     pub snap_id: String,
@@ -57,6 +70,8 @@ pub struct SnapshotEntry {
     pub depth: i32,
     pub power: String,
     pub is_current: bool,
+    /// False when this vCenter's tags could not be loaded, so `tags` may be incomplete.
+    pub tags_loaded: bool,
     /// Tag names attached to the VM, for display.
     pub tags: Vec<String>,
     /// Lower-cased `category/name` for each tag, matched by `tag:` search terms.
@@ -66,6 +81,11 @@ pub struct SnapshotEntry {
 }
 
 impl SnapshotEntry {
+    pub fn make_key(vc: &str, snap_id: &str) -> String {
+        // `/` can't occur in a normalized host, so the key is unambiguous.
+        format!("{vc}/{snap_id}")
+    }
+
     pub fn set_tags(&mut self, tags: &[VmTag]) {
         self.tags = tags.iter().map(|t| t.name.clone()).collect();
         self.tag_keys = tags.iter().map(|t| format!("{}/{}", t.category, t.name).to_lowercase()).collect();
@@ -79,18 +99,25 @@ impl SnapshotEntry {
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub job_id: u64,
+    /// vCenter to run on.
+    pub vc: String,
+    /// [`SnapshotEntry::key`], echoed back in [`UiEvent::Job`].
+    pub key: String,
     pub vm_id: String,
     pub snap_id: String,
     pub depth: i32,
 }
 
 pub enum Command {
+    /// Add a connection. `host` is normalized here.
     Connect { host: String, user: String, password: String, insecure: bool },
-    /// Fresh credentials after [`UiEvent::ReauthRequired`].
-    Reauth { user: String, password: String },
-    Refresh,
-    Disconnect,
-    Delete { jobs: Vec<JobSpec>, consolidate: bool, parallel: usize },
+    /// Fresh credentials for `host` after [`UiEvent::ReauthRequired`].
+    Reauth { host: String, user: String, password: String },
+    /// Reload one vCenter, or all of them.
+    Refresh { host: Option<String> },
+    Disconnect { host: String },
+    DisconnectAll,
+    Delete { jobs: Vec<JobSpec>, consolidate: bool, parallel_per_vc: usize },
     CancelPending,
     Shutdown,
 }
@@ -108,17 +135,17 @@ pub enum JobUpdate {
 pub enum UiEvent {
     /// `insecure` = connected with certificate/hostname verification disabled.
     Connected { host: String, insecure: bool },
-    ConnectFailed(String),
-    /// The session is no longer authenticated; ask the user to sign in again.
-    ReauthRequired { user: String },
-    ReauthFailed(String),
-    Reauthenticated,
-    Loading,
+    ConnectFailed { host: String, message: String },
+    /// `host`'s session is no longer authenticated; ask the user to sign in again.
+    ReauthRequired { host: String, user: String },
+    ReauthFailed { host: String, message: String },
+    Reauthenticated { host: String },
+    Loading { host: String },
     /// `tag_warning` is set when tags could not be loaded (the snapshot list is still valid).
-    Snapshots { list: Vec<SnapshotEntry>, tag_warning: Option<String> },
-    LoadFailed(String),
-    Disconnected,
-    Job { job_id: u64, snap_id: String, update: JobUpdate },
+    Snapshots { host: String, list: Vec<SnapshotEntry>, tag_warning: Option<String> },
+    LoadFailed { host: String, message: String },
+    Disconnected { host: String },
+    Job { job_id: u64, key: String, update: JobUpdate },
     BatchFinished { succeeded: usize, failed: usize, unknown: usize, cancelled: usize },
 }
 
@@ -132,6 +159,13 @@ pub type Post = fn(UiEvent);
 pub struct Conn {
     client: Arc<Client>,
     tags: Tags,
+}
+
+impl Conn {
+    /// vCenter's own identity, to spot the same server added under two names.
+    fn instance_uuid(&self) -> Option<String> {
+        self.client.service_content().about.instance_uuid.clone().filter(|u| !u.is_empty())
+    }
 }
 
 /// What an operation holds: a connection and the generation it belongs to.
@@ -159,15 +193,26 @@ enum Link<C> {
 struct Session<C = Conn> {
     host: String,
     insecure: bool,
+    instance_uuid: Option<String>,
     user: Mutex<String>,
     link: watch::Sender<Link<C>>,
+    /// Incremented per load; only the latest load's result is shown.
+    load_seq: AtomicU64,
     post: Post,
 }
 
 impl<C> Session<C> {
-    fn new(host: String, user: String, insecure: bool, conn: C, post: Post) -> Arc<Self> {
+    fn new(host: String, user: String, insecure: bool, instance_uuid: Option<String>, conn: C, post: Post) -> Arc<Self> {
         let (link, _) = watch::channel(Link::Live(1, Arc::new(conn)));
-        Arc::new(Self { host, insecure, user: Mutex::new(user), link, post })
+        Arc::new(Self {
+            host,
+            insecure,
+            instance_uuid,
+            user: Mutex::new(user),
+            link,
+            load_seq: AtomicU64::new(0),
+            post,
+        })
     }
 
     fn user(&self) -> String {
@@ -195,7 +240,7 @@ impl<C> Session<C> {
             _ => false,
         });
         if newly_expired {
-            (self.post)(UiEvent::ReauthRequired { user: self.user() });
+            (self.post)(UiEvent::ReauthRequired { host: self.host.clone(), user: self.user() });
         }
         self.wait_live(generation + 1).await
     }
@@ -282,10 +327,8 @@ async fn close_conn(conn: &Conn) {
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.client.close()).await;
 }
 
-async fn close_session(session: &mut Option<Arc<Session>>) {
-    if let Some(s) = session.take()
-        && let Some(conn) = s.close()
-    {
+async fn close_session(session: &Session) {
+    if let Some(conn) = session.close() {
         close_conn(&conn).await;
     }
 }
@@ -310,65 +353,154 @@ pub fn spawn_worker(post: Post) -> (mpsc::UnboundedSender<Command>, std::thread:
     (tx, handle)
 }
 
-async fn worker_loop(mut rx: mpsc::UnboundedReceiver<Command>, post: Post) {
-    let mut session: Option<Arc<Session>> = None;
-    let mut cancel = Arc::new(AtomicBool::new(false));
+/// Results of logins that run in the background, fed back into the worker loop.
+enum LoginDone {
+    Connect { host: String, attempt: u64, user: String, insecure: bool, result: Result<Conn, String> },
+    Reauth { host: String, user: String, result: Result<Conn, String> },
+}
 
-    while let Some(cmd) = rx.recv().await {
+async fn worker_loop(mut rx: mpsc::UnboundedReceiver<Command>, post: Post) {
+    let mut sessions: HashMap<String, Arc<Session>> = HashMap::new();
+    // Logins in flight: host -> attempt number (a Disconnect meanwhile makes the result stale).
+    let mut connecting: HashMap<String, u64> = HashMap::new();
+    let mut reauthing: HashSet<String> = HashSet::new();
+    let mut next_attempt = 0u64;
+    let mut cancel = Arc::new(AtomicBool::new(false));
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<LoginDone>();
+
+    loop {
+        let cmd = tokio::select! {
+            cmd = rx.recv() => match cmd {
+                Some(c) => c,
+                None => break,
+            },
+            Some(done) = done_rx.recv() => {
+                match done {
+                    LoginDone::Connect { host, attempt, user, insecure, result } => {
+                        let current = connecting.get(&host) == Some(&attempt);
+                        match result {
+                            Ok(conn) if !current => close_conn(&conn).await,
+                            Ok(conn) => {
+                                connecting.remove(&host);
+                                let uuid = conn.instance_uuid();
+                                let duplicate = uuid.as_ref().and_then(|u| {
+                                    sessions.values().find(|s| s.instance_uuid.as_ref() == Some(u)).map(|s| s.host.clone())
+                                });
+                                if let Some(existing) = duplicate {
+                                    close_conn(&conn).await;
+                                    post(UiEvent::ConnectFailed {
+                                        host,
+                                        message: format!("This is the same vCenter as {existing}, which is already connected."),
+                                    });
+                                    continue;
+                                }
+                                let s = Session::new(host.clone(), user, insecure, uuid, conn, post);
+                                sessions.insert(host.clone(), s.clone());
+                                post(UiEvent::Connected { host, insecure });
+                                spawn_load(s, post);
+                            }
+                            Err(message) => {
+                                if current {
+                                    connecting.remove(&host);
+                                    post(UiEvent::ConnectFailed { host, message });
+                                }
+                            }
+                        }
+                    }
+                    LoginDone::Reauth { host, user, result } => {
+                        reauthing.remove(&host);
+                        let session = sessions.get(&host).cloned();
+                        match (result, session) {
+                            (Ok(conn), Some(s)) => match s.renew(&user, conn) {
+                                Ok(old) => {
+                                    post(UiEvent::Reauthenticated { host });
+                                    close_conn(&old).await;
+                                }
+                                Err(unused) => close_conn(&unused).await,
+                            },
+                            (Ok(conn), None) => close_conn(&conn).await, // disconnected meanwhile
+                            (Err(message), Some(_)) => post(UiEvent::ReauthFailed { host, message }),
+                            (Err(_), None) => {}
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
         match cmd {
             Command::Connect { host, user, password, insecure } => {
-                close_session(&mut session).await;
                 let host = normalize_host(&host);
-                match login(&host, &user, &password, insecure).await {
-                    Ok(conn) => {
-                        let s = Session::new(host.clone(), user, insecure, conn, post);
-                        post(UiEvent::Connected { host, insecure });
-                        spawn_load(s.clone(), post);
-                        session = Some(s);
-                    }
-                    Err(msg) => post(UiEvent::ConnectFailed(msg)),
+                if host.is_empty() {
+                    continue;
                 }
+                if sessions.contains_key(&host) || connecting.contains_key(&host) {
+                    post(UiEvent::ConnectFailed { host, message: "Already connected (or connecting).".into() });
+                    continue;
+                }
+                next_attempt += 1;
+                connecting.insert(host.clone(), next_attempt);
+                let (attempt, tx) = (next_attempt, done_tx.clone());
+                tokio::spawn(async move {
+                    let result = login(&host, &user, &password, insecure).await;
+                    let _ = tx.send(LoginDone::Connect { host, attempt, user, insecure, result });
+                });
             }
-            Command::Reauth { user, password } => {
-                let Some(s) = session.clone() else { continue };
+            Command::Reauth { host, user, password } => {
+                let Some(s) = sessions.get(&host) else { continue };
                 if !s.is_expired() {
-                    post(UiEvent::Reauthenticated);
+                    post(UiEvent::Reauthenticated { host });
                     continue;
                 }
-                match login(&s.host, &user, &password, s.insecure).await {
-                    Ok(conn) => match s.renew(&user, conn) {
-                        Ok(old) => {
-                            post(UiEvent::Reauthenticated);
-                            close_conn(&old).await;
-                        }
-                        Err(unused) => close_conn(&unused).await,
-                    },
-                    Err(msg) => post(UiEvent::ReauthFailed(msg)),
+                if !reauthing.insert(host.clone()) {
+                    continue; // a sign-in for this vCenter is already in progress
                 }
+                let (insecure, tx) = (s.insecure, done_tx.clone());
+                tokio::spawn(async move {
+                    let result = login(&host, &user, &password, insecure).await;
+                    let _ = tx.send(LoginDone::Reauth { host, user, result });
+                });
             }
-            Command::Refresh => match &session {
-                Some(s) => spawn_load(s.clone(), post),
-                None => post(UiEvent::LoadFailed("Not connected".into())),
-            },
-            Command::Disconnect => {
-                cancel.store(true, Ordering::SeqCst);
-                close_session(&mut session).await;
-                post(UiEvent::Disconnected);
-            }
-            Command::Delete { jobs, consolidate, parallel } => {
-                let Some(s) = session.clone() else {
-                    for j in jobs {
-                        post(UiEvent::Job {
-                            job_id: j.job_id,
-                            snap_id: j.snap_id,
-                            update: JobUpdate::Failed("Not connected".into()),
-                        });
+            Command::Refresh { host } => match host {
+                Some(h) => {
+                    if let Some(s) = sessions.get(&h) {
+                        spawn_load(s.clone(), post);
                     }
-                    post(UiEvent::BatchFinished { succeeded: 0, failed: 0, unknown: 0, cancelled: 0 });
-                    continue;
-                };
+                }
+                None => {
+                    for s in sessions.values() {
+                        spawn_load(s.clone(), post);
+                    }
+                }
+            },
+            Command::Disconnect { host } => {
+                connecting.remove(&host);
+                reauthing.remove(&host);
+                // Jobs for this vCenter see the closed session and stop; others carry on.
+                if let Some(s) = sessions.remove(&host) {
+                    close_session(&s).await;
+                }
+                post(UiEvent::Disconnected { host });
+            }
+            Command::DisconnectAll => {
+                cancel.store(true, Ordering::SeqCst);
+                connecting.clear();
+                reauthing.clear();
+                for (host, s) in sessions.drain() {
+                    close_session(&s).await;
+                    post(UiEvent::Disconnected { host });
+                }
+            }
+            Command::Delete { jobs, consolidate, parallel_per_vc } => {
                 cancel = Arc::new(AtomicBool::new(false));
-                tokio::spawn(run_batch(s, jobs, consolidate, parallel.max(1), cancel.clone(), post));
+                tokio::spawn(run_batch(
+                    sessions.clone(),
+                    jobs,
+                    consolidate,
+                    parallel_per_vc.max(1),
+                    cancel.clone(),
+                    post,
+                ));
             }
             Command::CancelPending => cancel.store(true, Ordering::SeqCst),
             Command::Shutdown => break,
@@ -376,7 +508,9 @@ async fn worker_loop(mut rx: mpsc::UnboundedReceiver<Command>, post: Post) {
     }
 
     cancel.store(true, Ordering::SeqCst);
-    close_session(&mut session).await;
+    for s in sessions.values() {
+        close_session(s).await;
+    }
 }
 
 /// Flatten an error and its sources into one line (reqwest hides the TLS cause in `source()`).
@@ -416,11 +550,12 @@ fn connect_error_text(e: &(dyn std::error::Error + 'static), host: &str, insecur
     }
 }
 
-fn normalize_host(host: &str) -> String {
+/// Strip scheme and path and lower-case, so one vCenter always gets the same identity.
+pub fn normalize_host(host: &str) -> String {
     let h = host.trim();
     let h = h.strip_prefix("https://").or_else(|| h.strip_prefix("http://")).unwrap_or(h);
     let h = h.split('/').next().unwrap_or(h);
-    h.to_string()
+    h.to_lowercase()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -433,21 +568,28 @@ enum LoadError {
 }
 
 fn spawn_load(session: Arc<Session>, post: Post) {
-    post(UiEvent::Loading);
+    let seq = session.load_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    post(UiEvent::Loading { host: session.host.clone() });
     tokio::spawn(async move {
+        let host = session.host.clone();
         let Some(mut lease) = session.current().await else { return };
         loop {
-            match load_all(&lease).await {
+            let result = load_all(&host, &lease).await;
+            // A newer refresh of this vCenter started meanwhile: its result wins.
+            if session.load_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            match result {
                 Ok((list, tag_warning)) => {
-                    post(UiEvent::Snapshots { list, tag_warning });
+                    post(UiEvent::Snapshots { host, list, tag_warning });
                     return;
                 }
                 Err(LoadError::Unauthenticated) => match session.renew_after(lease.generation).await {
                     Some(l) => lease = l,
                     None => return, // disconnected
                 },
-                Err(LoadError::Failed(msg)) => {
-                    post(UiEvent::LoadFailed(msg));
+                Err(LoadError::Failed(message)) => {
+                    post(UiEvent::LoadFailed { host, message });
                     return;
                 }
             }
@@ -455,8 +597,8 @@ fn spawn_load(session: Arc<Session>, post: Post) {
     });
 }
 
-async fn load_all(conn: &Conn) -> Result<(Vec<SnapshotEntry>, Option<String>), LoadError> {
-    let mut list = load_snapshots(&conn.client).await.map_err(|e| {
+async fn load_all(vc: &str, conn: &Conn) -> Result<(Vec<SnapshotEntry>, Option<String>), LoadError> {
+    let mut list = load_snapshots(vc, &conn.client).await.map_err(|e| {
         if e.client_error().is_some_and(is_not_authenticated) {
             LoadError::Unauthenticated
         } else {
@@ -471,6 +613,11 @@ async fn load_all(conn: &Conn) -> Result<(Vec<SnapshotEntry>, Option<String>), L
         },
         Err(e) => Some(e.clone()),
     };
+    if tag_warning.is_some() {
+        for e in &mut list {
+            e.tags_loaded = false;
+        }
+    }
     Ok((list, tag_warning.map(|e| format!("Tags unavailable ({e})"))))
 }
 
@@ -491,7 +638,7 @@ async fn attach_tags(tags: &Arc<TagClient>, list: &mut [SnapshotEntry]) -> Resul
     Ok(())
 }
 
-async fn load_snapshots(client: &Arc<Client>) -> vim_rs::core::error::Result<Vec<SnapshotEntry>> {
+async fn load_snapshots(vc: &str, client: &Arc<Client>) -> vim_rs::core::error::Result<Vec<SnapshotEntry>> {
     let retriever = ObjectRetriever::new(client.clone())?;
     let vms: Vec<VmSnapshots> = retriever
         .retrieve_objects_from_container(&client.service_content().root_folder)
@@ -503,55 +650,59 @@ async fn load_snapshots(client: &Arc<Client>) -> vim_rs::core::error::Result<Vec
         let Some(info) = vm.snapshot else { continue };
         let power = power_text(&vm.power_state);
         let current = info.current_snapshot.as_ref().map(|m| m.value.clone());
+        let ctx = VmCtx { vc, vm_id: &vm.id.value, vm_name: &vm.name, power: &power, current: current.as_deref(), now };
         for tree in &info.root_snapshot_list {
-            flatten(tree, 0, &vm.id.value, &vm.name, &power, current.as_deref(), now, &mut out);
+            flatten(tree, 0, &ctx, &mut out);
         }
     }
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flatten(
-    node: &VirtualMachineSnapshotTree,
-    depth: i32,
-    vm_id: &str,
-    vm_name: &str,
-    power: &str,
-    current: Option<&str>,
+struct VmCtx<'a> {
+    vc: &'a str,
+    vm_id: &'a str,
+    vm_name: &'a str,
+    power: &'a str,
+    current: Option<&'a str>,
     now: DateTime<Utc>,
-    out: &mut Vec<SnapshotEntry>,
-) {
+}
+
+fn flatten(node: &VirtualMachineSnapshotTree, depth: i32, vm: &VmCtx, out: &mut Vec<SnapshotEntry>) {
     let (created, created_ts, age_days) = match DateTime::parse_from_rfc3339(&node.create_time) {
         Ok(dt) => {
             let utc = dt.with_timezone(&Utc);
             (
                 dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
                 utc.timestamp(),
-                (now - utc).num_days().max(0),
+                (vm.now - utc).num_days().max(0),
             )
         }
         Err(_) => (node.create_time.clone(), 0, 0),
     };
-    let haystack = format!("{} {} {} {}", vm_name, node.name, node.description, power).to_lowercase();
+    let haystack = format!("{} {} {} {}", vm.vm_name, node.name, node.description, vm.power).to_lowercase();
+    let snap_id = node.snapshot.value.clone();
     out.push(SnapshotEntry {
-        vm_id: vm_id.to_string(),
-        vm_name: vm_name.to_string(),
-        snap_id: node.snapshot.value.clone(),
+        vc: vm.vc.to_string(),
+        key: SnapshotEntry::make_key(vm.vc, &snap_id),
+        vm_id: vm.vm_id.to_string(),
+        vm_name: vm.vm_name.to_string(),
+        is_current: vm.current == Some(snap_id.as_str()),
+        snap_id,
         name: node.name.clone(),
         description: node.description.replace(['\r', '\n'], " "),
         created,
         created_ts,
         age_days,
         depth,
-        power: power.to_string(),
-        is_current: current == Some(node.snapshot.value.as_str()),
+        power: vm.power.to_string(),
+        tags_loaded: true,
         tags: Vec::new(),
         tag_keys: Vec::new(),
         haystack,
     });
     if let Some(children) = &node.child_snapshot_list {
         for child in children {
-            flatten(child, depth + 1, vm_id, vm_name, power, current, now, out);
+            flatten(child, depth + 1, vm, out);
         }
     }
 }
@@ -579,54 +730,74 @@ struct Tally {
     cancelled: usize,
 }
 
+impl Tally {
+    fn count(&mut self, u: &JobUpdate) {
+        match u {
+            JobUpdate::Succeeded => self.succeeded += 1,
+            JobUpdate::Unknown(_) => self.unknown += 1,
+            JobUpdate::Cancelled => self.cancelled += 1,
+            _ => self.failed += 1,
+        }
+    }
+}
+
+/// Group jobs by (vCenter, VM), each group deepest snapshot first.
+fn group_jobs(jobs: Vec<JobSpec>) -> BTreeMap<(String, String), Vec<JobSpec>> {
+    let mut groups: BTreeMap<(String, String), Vec<JobSpec>> = BTreeMap::new();
+    for j in jobs {
+        groups.entry((j.vc.clone(), j.vm_id.clone())).or_default().push(j);
+    }
+    for group in groups.values_mut() {
+        // Removing leaves before their parents keeps each consolidation small.
+        group.sort_by_key(|j| std::cmp::Reverse(j.depth));
+    }
+    groups
+}
+
 async fn run_batch(
-    session: Arc<Session>,
+    sessions: HashMap<String, Arc<Session>>,
     jobs: Vec<JobSpec>,
     consolidate: bool,
-    parallel: usize,
+    parallel_per_vc: usize,
     cancel: Arc<AtomicBool>,
     post: Post,
 ) {
     // vCenter rejects concurrent snapshot operations on the same VM, so jobs are grouped per VM
-    // and run sequentially within a group; up to `parallel` VMs are processed at once.
-    let mut groups: BTreeMap<String, Vec<JobSpec>> = BTreeMap::new();
-    for j in jobs {
-        groups.entry(j.vm_id.clone()).or_default().push(j);
-    }
+    // and run sequentially within a group. Each vCenter runs up to `parallel_per_vc` VMs at once,
+    // independently of the others.
+    let limits: HashMap<String, Arc<Semaphore>> =
+        sessions.keys().map(|h| (h.clone(), Arc::new(Semaphore::new(parallel_per_vc)))).collect();
 
-    let sem = Arc::new(Semaphore::new(parallel));
+    let mut total = Tally::default();
     let mut set = JoinSet::new();
-    for (_, mut group) in groups {
-        // Deepest snapshots first: removing leaves before their parents keeps each
-        // consolidation small.
-        group.sort_by_key(|j| std::cmp::Reverse(j.depth));
-        let session = session.clone();
-        let sem = sem.clone();
+    for ((vc, _), group) in group_jobs(jobs) {
+        let (Some(session), Some(sem)) = (sessions.get(&vc).cloned(), limits.get(&vc).cloned()) else {
+            for job in group {
+                let update = JobUpdate::Failed(format!("Not connected to {vc}"));
+                total.count(&update);
+                post(UiEvent::Job { job_id: job.job_id, key: job.key, update });
+            }
+            continue;
+        };
         let cancel = cancel.clone();
         set.spawn(async move {
             let mut tally = Tally::default();
             let _permit = sem.acquire_owned().await;
             for job in group {
                 if cancel.load(Ordering::SeqCst) {
-                    post(UiEvent::Job { job_id: job.job_id, snap_id: job.snap_id, update: JobUpdate::Cancelled });
-                    tally.cancelled += 1;
+                    tally.count(&JobUpdate::Cancelled);
+                    post(UiEvent::Job { job_id: job.job_id, key: job.key, update: JobUpdate::Cancelled });
                     continue;
                 }
-                post(UiEvent::Job { job_id: job.job_id, snap_id: job.snap_id.clone(), update: JobUpdate::Started });
+                post(UiEvent::Job { job_id: job.job_id, key: job.key.clone(), update: JobUpdate::Started });
                 let update = delete_one(&session, &job, consolidate, &cancel, post).await;
-                match &update {
-                    JobUpdate::Succeeded => tally.succeeded += 1,
-                    JobUpdate::Unknown(_) => tally.unknown += 1,
-                    JobUpdate::Cancelled => tally.cancelled += 1,
-                    _ => tally.failed += 1,
-                }
-                post(UiEvent::Job { job_id: job.job_id, snap_id: job.snap_id, update });
+                tally.count(&update);
+                post(UiEvent::Job { job_id: job.job_id, key: job.key, update });
             }
             tally
         });
     }
 
-    let mut total = Tally::default();
     while let Some(res) = set.join_next().await {
         if let Ok(t) = res {
             total.succeeded += t.succeeded;
@@ -652,11 +823,7 @@ async fn delete_one(
     post: Post,
 ) -> JobUpdate {
     let report = |percent: Option<i32>, status: String| {
-        post(UiEvent::Job {
-            job_id: job.job_id,
-            snap_id: job.snap_id.clone(),
-            update: JobUpdate::Progress { percent, status },
-        })
+        post(UiEvent::Job { job_id: job.job_id, key: job.key.clone(), update: JobUpdate::Progress { percent, status } })
     };
 
     let Some(mut lease) = session.current().await else {
@@ -770,9 +937,42 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn normalize_host_strips_scheme_and_path() {
-        assert_eq!(normalize_host(" https://vc.example.com/ui/ "), "vc.example.com");
+    fn normalize_host_strips_scheme_and_path_and_lowercases() {
+        assert_eq!(normalize_host(" https://VC.Example.com/ui/ "), "vc.example.com");
         assert_eq!(normalize_host("vc.example.com:8443"), "vc.example.com:8443");
+    }
+
+    #[test]
+    fn keys_are_unique_across_vcenters() {
+        let a = SnapshotEntry::make_key("vc1.example.com", "snapshot-45");
+        let b = SnapshotEntry::make_key("vc2.example.com", "snapshot-45");
+        assert_ne!(a, b);
+    }
+
+    fn job(id: u64, vc: &str, vm: &str, depth: i32) -> JobSpec {
+        JobSpec {
+            job_id: id,
+            vc: vc.into(),
+            key: SnapshotEntry::make_key(vc, &format!("snapshot-{id}")),
+            vm_id: vm.into(),
+            snap_id: format!("snapshot-{id}"),
+            depth,
+        }
+    }
+
+    #[test]
+    fn jobs_group_per_vcenter_and_vm() {
+        // vm-1 exists on both vCenters; they are different VMs and must not share a queue.
+        let groups = group_jobs(vec![
+            job(1, "vc1", "vm-1", 0),
+            job(2, "vc2", "vm-1", 0),
+            job(3, "vc1", "vm-1", 2),
+            job(4, "vc1", "vm-2", 0),
+        ]);
+        assert_eq!(groups.len(), 3);
+        let ids: Vec<u64> = groups[&("vc1".to_string(), "vm-1".to_string())].iter().map(|j| j.job_id).collect();
+        assert_eq!(ids, vec![3, 1], "deepest first within a VM");
+        assert_eq!(groups[&("vc2".to_string(), "vm-1".to_string())].len(), 1);
     }
 
     fn fault(json: &str) -> client::Error {
@@ -799,7 +999,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_expiries_prompt_once_and_all_resume_on_renewal() {
-        let s: Arc<Session<&'static str>> = Session::new("vc".into(), "alice".into(), false, "first", count_prompts);
+        let s: Arc<Session<&'static str>> =
+            Session::new("vc".into(), "alice".into(), false, None, "first", count_prompts);
         let lease = s.current().await.unwrap();
         assert_eq!(lease.generation, 1);
 
@@ -841,7 +1042,7 @@ mod tests {
     #[tokio::test]
     async fn closing_releases_waiters() {
         fn ignore(_: UiEvent) {}
-        let s: Arc<Session<u8>> = Session::new("vc".into(), "u".into(), false, 7, ignore);
+        let s: Arc<Session<u8>> = Session::new("vc".into(), "u".into(), false, None, 7, ignore);
         let waiter = {
             let s = s.clone();
             tokio::spawn(async move { s.renew_after(1).await.is_none() })
