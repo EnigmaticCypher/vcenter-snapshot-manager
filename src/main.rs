@@ -14,7 +14,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use selection::{Filter, Selection};
-use vcenter::{Command, JobSpec, JobUpdate, SnapshotEntry, UiEvent};
+use vcenter::{Command, JobOp, JobSpec, JobUpdate, SnapshotEntry, UiEvent, VmEntry};
 
 slint::include_modules!();
 
@@ -54,7 +54,17 @@ struct App {
     settings: RefCell<settings::Settings>,
     /// vCenters waiting for the user to sign in again, (host, user). The front one is shown.
     reauth_queue: RefCell<VecDeque<(String, String)>>,
+    /// Every VM (for "Create snapshots"), with its own search and selection.
+    vms: RefCell<Selection<VmEntry>>,
+    vm_rows: Rc<VecModel<VmRow>>,
+    /// The running (or last) batch creates snapshots rather than deleting them.
+    batch_creates: Cell<bool>,
 }
+
+const ACTION_DELETE: &str = "Delete";
+const ACTION_CREATE: &str = "Create";
+/// How `power_text` in vcenter.rs shows a powered-on VM.
+const POWER_ON: &str = "On";
 
 thread_local! {
     static UI: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -84,6 +94,22 @@ fn to_row(e: &SnapshotEntry, selected: bool) -> SnapshotRow {
         is_current: e.is_current,
         selected,
     }
+}
+
+fn to_vm_row(v: &VmEntry, selected: bool) -> VmRow {
+    VmRow {
+        vc: v.vc.as_str().into(),
+        vm: v.name.as_str().into(),
+        power: v.power.as_str().into(),
+        snapshots: v.snapshot_count.min(i32::MAX as usize) as i32,
+        tags: v.tags.join(", ").into(),
+        selected,
+    }
+}
+
+/// Default name offered for new snapshots.
+fn default_snapshot_name() -> String {
+    chrono::Local::now().format("Snapshot %Y-%m-%d %H:%M").to_string()
 }
 
 /// Split the host field on commas, semicolons and whitespace; normalize and de-duplicate.
@@ -358,50 +384,159 @@ impl App {
         }
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         self.close_confirm();
-        let mut specs = Vec::new();
-        let mut new_rows = Vec::new();
-        for e in &pending {
-            let job_id = self.next_job_id.get();
-            self.next_job_id.set(job_id + 1);
-            specs.push(JobSpec {
-                job_id,
-                vc: e.vc.clone(),
-                key: e.key.clone(),
-                vm_id: e.vm_id.clone(),
-                snap_id: e.snap_id.clone(),
-                depth: e.depth,
-            });
-            new_rows.push((
-                job_id,
-                JobRow {
-                    vc: e.vc.as_str().into(),
-                    vm: e.vm_name.as_str().into(),
-                    name: e.name.as_str().into(),
-                    progress: 0.0,
-                    indeterminate: false,
-                    status: "Waiting".into(),
-                    state: STATE_WAITING,
-                },
-            ));
-        }
-        if specs.is_empty() {
+        let consolidate = w.get_consolidate();
+        let jobs = pending
+            .iter()
+            .map(|e| {
+                let op = JobOp::Remove { snap_id: e.snap_id.clone(), depth: e.depth, consolidate };
+                (e.vc.clone(), e.key.clone(), e.vm_id.clone(), e.vm_name.clone(), e.name.clone(), op)
+            })
+            .collect();
+        self.run_jobs(ACTION_DELETE, jobs);
+    }
+
+    /// Add the jobs to the progress list and start them as one batch.
+    /// Each job is (vc, key, vm_id, vm_name, snapshot name, op).
+    fn run_jobs(&self, action: &str, jobs: Vec<(String, String, String, String, String, JobOp)>) {
+        if jobs.is_empty() {
             return;
         }
+        let w = self.win();
+        let count = jobs.len();
+        let mut specs = Vec::with_capacity(count);
+        for (vc, key, vm_id, vm_name, name, op) in jobs {
+            let job_id = self.next_job_id.get();
+            self.next_job_id.set(job_id + 1);
+            self.job_ids.borrow_mut().push(job_id);
+            self.jobs.push(JobRow {
+                action: action.into(),
+                vc: vc.as_str().into(),
+                vm: vm_name.into(),
+                name: name.into(),
+                progress: 0.0,
+                indeterminate: false,
+                status: "Waiting".into(),
+                state: STATE_WAITING,
+            });
+            specs.push(JobSpec { job_id, vc, key, vm_id, op });
+        }
+        let creating = action == ACTION_CREATE;
+        self.batch_creates.set(creating);
+        w.set_jobs_running(true);
+        w.set_status_text(format!("{} {count} snapshot(s)…", if creating { "Creating" } else { "Deleting" }).into());
+        self.update_jobs_summary();
+        self.send(Command::RunJobs { jobs: specs, parallel_per_vc: w.get_parallel_vms().max(1) as usize });
+    }
+
+    // ---- creating snapshots ----
+
+    fn open_create(&self) {
+        let w = self.win();
+        if w.get_create_name().trim().is_empty() {
+            w.set_create_name(default_snapshot_name().into());
+        }
+        w.set_create_error("".into());
+        w.set_show_create(true);
+        self.refilter_vms();
+    }
+
+    fn close_create(&self) {
+        let w = self.win();
+        w.set_show_create(false);
+        w.set_create_error("".into());
+    }
+
+    fn refilter_vms(&self) {
+        let w = self.win();
+        let search = w.get_vm_search();
         {
-            let mut ids = self.job_ids.borrow_mut();
-            for (id, row) in new_rows {
-                ids.push(id);
-                self.jobs.push(row);
+            let mut vms = self.vms.borrow_mut();
+            vms.apply(&Filter { search: search.as_str(), min_age_days: 0, only_selected: w.get_vm_only_selected() });
+            w.set_vm_tag_hidden_vcs(vms.tag_hidden_vcs.join(", ").into());
+            w.set_vm_plain_untagged_vcs(vms.plain_terms_untagged_vcs.join(", ").into());
+            let rows: Vec<VmRow> = vms.visible.iter().map(|&i| to_vm_row(&vms.entries[i], vms.is_selected(i))).collect();
+            self.vm_rows.set_vec(rows);
+        }
+        self.update_vm_counts();
+    }
+
+    fn sync_vm_rows(&self, changed: impl IntoIterator<Item = usize>) {
+        let vms = self.vms.borrow();
+        for r in changed {
+            if let Some(mut row) = self.vm_rows.row_data(r) {
+                let sel = vms.is_selected(vms.visible[r]);
+                if row.selected != sel {
+                    row.selected = sel;
+                    self.vm_rows.set_row_data(r, row);
+                }
             }
         }
-        w.set_deleting(true);
-        w.set_status_text(format!("Deleting {} snapshot(s)…", specs.len()).into());
-        self.update_jobs_summary();
-        self.send(Command::Delete {
-            jobs: specs,
-            consolidate: w.get_consolidate(),
-            parallel_per_vc: w.get_parallel_vms().max(1) as usize,
-        });
+        drop(vms);
+        self.update_vm_counts();
+    }
+
+    /// After a bulk selection change: re-filter if "Selected only" hides rows, else just sync.
+    fn vm_selection_changed(&self) {
+        if self.win().get_vm_only_selected() {
+            self.refilter_vms();
+        } else {
+            let n = self.vm_rows.row_count();
+            self.sync_vm_rows(0..n);
+        }
+    }
+
+    fn update_vm_counts(&self) {
+        let w = self.win();
+        let vms = self.vms.borrow();
+        w.set_vm_total_count(vms.entries.len() as i32);
+        w.set_vm_visible_count(vms.visible.len() as i32);
+        w.set_vm_selected_count(vms.selected.len() as i32);
+        w.set_vm_selected_visible_count(vms.selected_visible_count() as i32);
+        w.set_vm_selected_off_count(vms.selected_entries().filter(|v| v.power != POWER_ON).count() as i32);
+        w.set_vm_selected_vc_count(vms.selected_entries().map(|v| v.vc.as_str()).collect::<HashSet<_>>().len() as i32);
+        w.set_vm_tag_blocked(vms.tag_blocked_selected() as i32);
+    }
+
+    fn start_create(&self) {
+        let w = self.win();
+        // The button enforces these too; check again here regardless.
+        if w.get_jobs_running() || self.vms.borrow().tag_blocked_selected() > 0 {
+            return;
+        }
+        let name = w.get_create_name().trim().to_string();
+        if name.is_empty() {
+            w.set_create_error("Enter a name for the snapshots.".into());
+            return;
+        }
+        let description = w.get_create_description().trim().to_string();
+        let (memory, quiesce) = (w.get_create_memory(), w.get_create_quiesce());
+        let mut selected: Vec<VmEntry> = self.vms.borrow().selected_entries().cloned().collect();
+        if selected.is_empty() {
+            return;
+        }
+        selected.sort_by(|a, b| a.vc.cmp(&b.vc).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        let jobs = selected
+            .into_iter()
+            .map(|v| {
+                // Memory and quiescing only apply to a running VM; ask for neither otherwise so
+                // vCenter doesn't reject (or have to second-guess) the request.
+                let on = v.power == POWER_ON;
+                let op = JobOp::Create {
+                    name: name.clone(),
+                    description: description.clone(),
+                    memory: memory && on,
+                    quiesce: quiesce && !memory && on,
+                };
+                (v.vc, v.key, v.vm_id, v.name, name.clone(), op)
+            })
+            .collect();
+        self.close_create();
+        self.run_jobs(ACTION_CREATE, jobs);
+        // Start fresh next time: new default name, nothing selected.
+        self.vms.borrow_mut().clear();
+        w.set_create_name("".into());
+        w.set_create_description("".into());
+        w.set_vm_only_selected(false);
     }
 
     fn update_job(&self, job_id: u64, f: impl FnOnce(&mut JobRow)) {
@@ -418,6 +553,9 @@ impl App {
     fn reset_all(&self) {
         let w = self.win();
         self.close_confirm();
+        self.close_create();
+        self.vms.borrow_mut().reset();
+        self.vm_rows.set_vec(Vec::new());
         self.reauth_queue.borrow_mut().clear();
         self.sync_reauth(true);
         w.set_show_add(false);
@@ -425,7 +563,7 @@ impl App {
         w.set_plain_untagged_vcs("".into());
         w.set_tag_blocked_selected(0);
         w.set_page(0);
-        w.set_deleting(false);
+        w.set_jobs_running(false);
         w.set_status_text("".into());
         // Offer the remembered vCenters again for the next sign-in.
         w.set_host(self.settings.borrow().hosts_field().into());
@@ -490,7 +628,7 @@ impl App {
                 self.update_conn(&host, |c| c.state = CONN_LOADING);
                 w.set_status_text(format!("{host}: loading snapshots…").into());
             }
-            UiEvent::Snapshots { host, list, tag_warning } => {
+            UiEvent::Snapshots { host, list, vms: vm_list, tag_warning } => {
                 if self.conn_index(&host).is_none() {
                     return; // disconnected meanwhile
                 }
@@ -509,6 +647,10 @@ impl App {
                 w.set_status_text(status.into());
                 self.list.borrow_mut().set_entries_for(&host, list);
                 self.refilter();
+                self.vms.borrow_mut().set_entries_for(&host, vm_list);
+                if w.get_show_create() {
+                    self.refilter_vms();
+                }
             }
             UiEvent::LoadFailed { host, message } => {
                 self.update_conn(&host, |c| {
@@ -529,12 +671,16 @@ impl App {
                     return;
                 }
                 self.list.borrow_mut().remove_vcenter(&host);
+                self.vms.borrow_mut().remove_vcenter(&host);
                 self.sync_conn_flags();
                 w.set_status_text(format!("Disconnected from {host}").into());
                 self.refilter();
+                if w.get_show_create() {
+                    self.refilter_vms();
+                }
             }
             UiEvent::Job { job_id, key, update } => {
-                let succeeded = matches!(update, JobUpdate::Succeeded);
+                let mut removed = false;
                 self.update_job(job_id, |row| match update {
                     JobUpdate::Started => {
                         row.state = STATE_RUNNING;
@@ -556,7 +702,8 @@ impl App {
                         row.state = STATE_SUCCEEDED;
                         row.indeterminate = false;
                         row.progress = 1.0;
-                        row.status = "Deleted".into();
+                        removed = row.action == ACTION_DELETE;
+                        row.status = if removed { "Deleted" } else { "Created" }.into();
                     }
                     JobUpdate::Failed(msg) => {
                         row.state = STATE_FAILED;
@@ -574,16 +721,18 @@ impl App {
                         row.status = "Cancelled".into();
                     }
                 });
-                if succeeded {
-                    // Drop it from the table immediately so the list reflects reality.
-                    self.list.borrow_mut().remove_snapshot(&key);
+                if removed {
+                    // Drop it from the table immediately so the list reflects reality. (New
+                    // snapshots appear with the refresh at the end of the batch.)
+                    self.list.borrow_mut().remove_key(&key);
                     self.refilter();
                 }
                 self.update_jobs_summary();
             }
             UiEvent::BatchFinished { succeeded, failed, unknown, cancelled } => {
-                w.set_deleting(false);
-                let mut msg = format!("Finished: {succeeded} deleted");
+                w.set_jobs_running(false);
+                let done = if self.batch_creates.get() { "created" } else { "deleted" };
+                let mut msg = format!("Finished: {succeeded} {done}");
                 if failed > 0 {
                     msg += &format!(", {failed} failed");
                 }
@@ -595,7 +744,8 @@ impl App {
                 }
                 w.set_status_text(msg.into());
                 self.update_jobs_summary();
-                // Re-read the inventory: removing a snapshot re-parents its children.
+                // Re-read the inventory: removing a snapshot re-parents its children, and new
+                // snapshots need to be listed.
                 self.send(Command::Refresh { host: None });
             }
         }
@@ -666,6 +816,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_jobs(ModelRc::from(jobs.clone()));
     window.set_confirm_rows(ModelRc::from(confirm_rows.clone()));
     window.set_connections(ModelRc::from(connections.clone()));
+    let vm_rows = Rc::new(VecModel::<VmRow>::default());
+    window.set_vm_rows(ModelRc::from(vm_rows.clone()));
 
     // Pre-fill the remembered vCenters; VCENTER_HOST still overrides them when set.
     let settings = settings::Settings::load();
@@ -696,6 +848,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         connect_replaces: Cell::new(false),
         settings: RefCell::new(settings),
         reauth_queue: RefCell::new(VecDeque::new()),
+        vms: RefCell::new(Selection::new()),
+        vm_rows,
+        batch_creates: Cell::new(false),
     });
     UI.with(|u| *u.borrow_mut() = Some(app.clone()));
 
@@ -794,9 +949,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     on!(on_request_delete, |a| a.prepare_confirm());
     on!(on_confirm_delete, |a| a.start_delete());
     on!(on_cancel_delete, |a| a.close_confirm());
+    on!(on_open_create, |a| a.open_create());
+    on!(on_cancel_create, |a| a.close_create());
+    on!(on_confirm_create, |a| a.start_create());
+    on!(on_vm_filter_changed, |a| a.refilter_vms());
+    on!(on_vm_row_clicked, |a, row, shift| {
+        let changed = a.vms.borrow_mut().click(row as usize, shift);
+        a.sync_vm_rows(changed);
+    });
+    on!(on_vm_sort_by, |a, col| {
+        a.vms.borrow_mut().toggle_sort(col);
+        let (c, asc) = {
+            let v = a.vms.borrow();
+            (v.sort_column, v.sort_ascending)
+        };
+        let w = a.win();
+        w.set_vm_sort_column(c);
+        w.set_vm_sort_ascending(asc);
+        a.refilter_vms();
+    });
+    on!(on_vm_select_visible, |a| {
+        a.vms.borrow_mut().select_visible();
+        a.vm_selection_changed();
+    });
+    on!(on_vm_deselect_visible, |a| {
+        a.vms.borrow_mut().deselect_visible();
+        a.vm_selection_changed();
+    });
+    on!(on_vm_clear_selection, |a| {
+        a.vms.borrow_mut().clear();
+        a.vm_selection_changed();
+    });
     on!(on_cancel_pending, |a| {
         a.send(Command::CancelPending);
-        a.win().set_status_text("Cancelling waiting deletions (running ones will finish)…".into());
+        a.win().set_status_text("Cancelling waiting snapshot tasks (running ones will finish)…".into());
     });
     on!(on_clear_finished, |a| {
         let mut ids = a.job_ids.borrow_mut();

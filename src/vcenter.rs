@@ -13,12 +13,12 @@
 //!
 //! # Session expiry
 //!
-//! vCenter caps a session's lifetime (configurable by admins), so a long batch of deletions can
+//! vCenter caps a session's lifetime (configurable by admins), so a long batch of snapshot tasks can
 //! outlive it. The app doesn't store the password, so it can't log in again by itself. When an
 //! operation is told its session is no longer authenticated (VIM `NotAuthenticated` fault, or
 //! HTTP 401 from the tagging REST API), it calls [`Session::renew_after`]. The first caller marks
 //! the session expired and asks the UI for fresh credentials. Every caller then waits until the
-//! user has signed in again (or disconnected) and retries with the new connection. Removal tasks
+//! user has signed in again (or disconnected) and retries with the new connection. Tasks
 //! already running keep running on vCenter, and their progress is picked up again afterwards.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 use vim_rs::core::ClientBuilder;
 use vim_rs::core::client::{self, Client};
 use vim_rs::core::pc_retrieve::ObjectRetriever;
-use vim_rs::mo::{Task, VirtualMachineSnapshot};
+use vim_rs::mo::{Task, VirtualMachine, VirtualMachineSnapshot};
 use vim_rs::types::enums::{TaskInfoStateEnum, VirtualMachinePowerStateEnum};
 use vim_rs::types::struct_enum::StructType;
 use vim_rs::types::structs::{MethodFault, VirtualMachineSnapshotTree};
@@ -44,10 +44,11 @@ use crate::tags::{TagClient, TagError, VmTag};
 type Tags = Result<Arc<TagClient>, String>;
 
 vim_retrievable!(
-    struct VmSnapshots: VirtualMachine {
+    struct VmInventory: VirtualMachine {
         name = "name",
         power_state = "runtime.power_state",
         snapshot = "snapshot",
+        template = "config.template",
     }
 );
 
@@ -96,16 +97,59 @@ impl SnapshotEntry {
     }
 }
 
+/// A virtual machine (templates excluded), for choosing where to create snapshots.
+#[derive(Clone, Debug)]
+pub struct VmEntry {
+    pub vc: String,
+    /// Globally unique identity: `<vc>/<vm_id>`.
+    pub key: String,
+    pub vm_id: String,
+    pub name: String,
+    pub power: String,
+    pub snapshot_count: usize,
+    pub tags_loaded: bool,
+    pub tags: Vec<String>,
+    pub tag_keys: Vec<String>,
+    pub haystack: String,
+}
+
+impl VmEntry {
+    fn set_tags(&mut self, tags: &[VmTag]) {
+        self.tags = tags.iter().map(|t| t.name.clone()).collect();
+        self.tag_keys = tags.iter().map(|t| format!("{}/{}", t.category, t.name).to_lowercase()).collect();
+        for k in &self.tag_keys {
+            self.haystack.push(' ');
+            self.haystack.push_str(k);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum JobOp {
+    /// Remove snapshot `snap_id`; `depth` orders removals within a VM (leaves first).
+    Remove { snap_id: String, depth: i32, consolidate: bool },
+    /// Take a new snapshot of the VM.
+    Create { name: String, description: String, memory: bool, quiesce: bool },
+}
+
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub job_id: u64,
     /// vCenter to run on.
     pub vc: String,
-    /// [`SnapshotEntry::key`], echoed back in [`UiEvent::Job`].
+    /// [`SnapshotEntry::key`] or [`VmEntry::key`], echoed back in [`UiEvent::Job`].
     pub key: String,
     pub vm_id: String,
-    pub snap_id: String,
-    pub depth: i32,
+    pub op: JobOp,
+}
+
+impl JobSpec {
+    fn depth(&self) -> i32 {
+        match self.op {
+            JobOp::Remove { depth, .. } => depth,
+            JobOp::Create { .. } => 0,
+        }
+    }
 }
 
 pub enum Command {
@@ -117,7 +161,8 @@ pub enum Command {
     Refresh { host: Option<String> },
     Disconnect { host: String },
     DisconnectAll,
-    Delete { jobs: Vec<JobSpec>, consolidate: bool, parallel_per_vc: usize },
+    /// Run a batch of snapshot removals and/or creations.
+    RunJobs { jobs: Vec<JobSpec>, parallel_per_vc: usize },
     CancelPending,
     Shutdown,
 }
@@ -127,7 +172,7 @@ pub enum JobUpdate {
     Progress { percent: Option<i32>, status: String },
     Succeeded,
     Failed(String),
-    /// The removal may or may not have happened (e.g. the task was lost track of).
+    /// The operation may or may not have happened (e.g. the task was lost track of).
     Unknown(String),
     Cancelled,
 }
@@ -142,7 +187,8 @@ pub enum UiEvent {
     Reauthenticated { host: String },
     Loading { host: String },
     /// `tag_warning` is set when tags could not be loaded (the snapshot list is still valid).
-    Snapshots { host: String, list: Vec<SnapshotEntry>, tag_warning: Option<String> },
+    /// `vms` lists every VM (not only those with snapshots), for creating snapshots.
+    Snapshots { host: String, list: Vec<SnapshotEntry>, vms: Vec<VmEntry>, tag_warning: Option<String> },
     LoadFailed { host: String, message: String },
     Disconnected { host: String },
     Job { job_id: u64, key: String, update: JobUpdate },
@@ -491,16 +537,9 @@ async fn worker_loop(mut rx: mpsc::UnboundedReceiver<Command>, post: Post) {
                     post(UiEvent::Disconnected { host });
                 }
             }
-            Command::Delete { jobs, consolidate, parallel_per_vc } => {
+            Command::RunJobs { jobs, parallel_per_vc } => {
                 cancel = Arc::new(AtomicBool::new(false));
-                tokio::spawn(run_batch(
-                    sessions.clone(),
-                    jobs,
-                    consolidate,
-                    parallel_per_vc.max(1),
-                    cancel.clone(),
-                    post,
-                ));
+                tokio::spawn(run_batch(sessions.clone(), jobs, parallel_per_vc.max(1), cancel.clone(), post));
             }
             Command::CancelPending => cancel.store(true, Ordering::SeqCst),
             Command::Shutdown => break,
@@ -580,8 +619,8 @@ fn spawn_load(session: Arc<Session>, post: Post) {
                 return;
             }
             match result {
-                Ok((list, tag_warning)) => {
-                    post(UiEvent::Snapshots { host, list, tag_warning });
+                Ok(Inventory { snapshots, vms, tag_warning }) => {
+                    post(UiEvent::Snapshots { host, list: snapshots, vms, tag_warning });
                     return;
                 }
                 Err(LoadError::Unauthenticated) => match session.renew_after(lease.generation).await {
@@ -597,8 +636,16 @@ fn spawn_load(session: Arc<Session>, post: Post) {
     });
 }
 
-async fn load_all(vc: &str, conn: &Conn) -> Result<(Vec<SnapshotEntry>, Option<String>), LoadError> {
-    let mut list = load_snapshots(vc, &conn.client).await.map_err(|e| {
+/// One vCenter's snapshots and VMs.
+struct Inventory {
+    snapshots: Vec<SnapshotEntry>,
+    vms: Vec<VmEntry>,
+    /// Set when tags could not be loaded.
+    tag_warning: Option<String>,
+}
+
+async fn load_all(vc: &str, conn: &Conn) -> Result<Inventory, LoadError> {
+    let (mut snapshots, mut vms) = load_inventory(vc, &conn.client).await.map_err(|e| {
         if e.client_error().is_some_and(is_not_authenticated) {
             LoadError::Unauthenticated
         } else {
@@ -606,7 +653,7 @@ async fn load_all(vc: &str, conn: &Conn) -> Result<(Vec<SnapshotEntry>, Option<S
         }
     })?;
     let tag_warning = match &conn.tags {
-        Ok(t) => match attach_tags(t, &mut list).await {
+        Ok(t) => match attach_tags(t, &mut snapshots, &mut vms).await {
             Ok(()) => None,
             Err(TagError::Unauthenticated) => return Err(LoadError::Unauthenticated),
             Err(e) => Some(e.to_string()),
@@ -614,48 +661,71 @@ async fn load_all(vc: &str, conn: &Conn) -> Result<(Vec<SnapshotEntry>, Option<S
         Err(e) => Some(e.clone()),
     };
     if tag_warning.is_some() {
-        for e in &mut list {
-            e.tags_loaded = false;
-        }
+        snapshots.iter_mut().for_each(|e| e.tags_loaded = false);
+        vms.iter_mut().for_each(|v| v.tags_loaded = false);
     }
-    Ok((list, tag_warning.map(|e| format!("Tags unavailable ({e})"))))
+    Ok(Inventory { snapshots, vms, tag_warning: tag_warning.map(|e| format!("Tags unavailable ({e})")) })
 }
 
-/// Look up tags for every VM that has snapshots and attach them to its entries.
-async fn attach_tags(tags: &Arc<TagClient>, list: &mut [SnapshotEntry]) -> Result<(), TagError> {
-    let mut vm_ids: Vec<String> = list.iter().map(|e| e.vm_id.clone()).collect();
-    vm_ids.sort();
-    vm_ids.dedup();
+/// Look up the tags of every VM and attach them to its VM and snapshot entries.
+async fn attach_tags(tags: &Arc<TagClient>, snapshots: &mut [SnapshotEntry], vms: &mut [VmEntry]) -> Result<(), TagError> {
+    let vm_ids: Vec<String> = vms.iter().map(|v| v.vm_id.clone()).collect();
     if vm_ids.is_empty() {
         return Ok(());
     }
     let by_vm = tags.tags_for_vms(&vm_ids).await?;
-    for e in list.iter_mut() {
+    for e in snapshots.iter_mut() {
         if let Some(t) = by_vm.get(&e.vm_id) {
             e.set_tags(t);
+        }
+    }
+    for v in vms.iter_mut() {
+        if let Some(t) = by_vm.get(&v.vm_id) {
+            v.set_tags(t);
         }
     }
     Ok(())
 }
 
-async fn load_snapshots(vc: &str, client: &Arc<Client>) -> vim_rs::core::error::Result<Vec<SnapshotEntry>> {
+async fn load_inventory(
+    vc: &str,
+    client: &Arc<Client>,
+) -> vim_rs::core::error::Result<(Vec<SnapshotEntry>, Vec<VmEntry>)> {
     let retriever = ObjectRetriever::new(client.clone())?;
-    let vms: Vec<VmSnapshots> = retriever
+    let vms: Vec<VmInventory> = retriever
         .retrieve_objects_from_container(&client.service_content().root_folder)
         .await?;
 
     let now = Utc::now();
-    let mut out = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut vm_list = Vec::new();
     for vm in vms {
-        let Some(info) = vm.snapshot else { continue };
         let power = power_text(&vm.power_state);
-        let current = info.current_snapshot.as_ref().map(|m| m.value.clone());
-        let ctx = VmCtx { vc, vm_id: &vm.id.value, vm_name: &vm.name, power: &power, current: current.as_deref(), now };
-        for tree in &info.root_snapshot_list {
-            flatten(tree, 0, &ctx, &mut out);
+        let before = snapshots.len();
+        // Templates can have snapshots (listed for deletion), but can't take new ones.
+        if let Some(info) = &vm.snapshot {
+            let current = info.current_snapshot.as_ref().map(|m| m.value.clone());
+            let ctx = VmCtx { vc, vm_id: &vm.id.value, vm_name: &vm.name, power: &power, current: current.as_deref(), now };
+            for tree in &info.root_snapshot_list {
+                flatten(tree, 0, &ctx, &mut snapshots);
+            }
+        }
+        if vm.template != Some(true) {
+            vm_list.push(VmEntry {
+                vc: vc.to_string(),
+                key: SnapshotEntry::make_key(vc, &vm.id.value),
+                haystack: format!("{} {}", vm.name, power).to_lowercase(),
+                vm_id: vm.id.value.clone(),
+                name: vm.name.clone(),
+                power,
+                snapshot_count: snapshots.len() - before,
+                tags_loaded: true,
+                tags: Vec::new(),
+                tag_keys: Vec::new(),
+            });
         }
     }
-    Ok(out)
+    Ok((snapshots, vm_list))
 }
 
 struct VmCtx<'a> {
@@ -749,7 +819,7 @@ fn group_jobs(jobs: Vec<JobSpec>) -> BTreeMap<(String, String), Vec<JobSpec>> {
     }
     for group in groups.values_mut() {
         // Removing leaves before their parents keeps each consolidation small.
-        group.sort_by_key(|j| std::cmp::Reverse(j.depth));
+        group.sort_by_key(|j| std::cmp::Reverse(j.depth()));
     }
     groups
 }
@@ -757,7 +827,6 @@ fn group_jobs(jobs: Vec<JobSpec>) -> BTreeMap<(String, String), Vec<JobSpec>> {
 async fn run_batch(
     sessions: HashMap<String, Arc<Session>>,
     jobs: Vec<JobSpec>,
-    consolidate: bool,
     parallel_per_vc: usize,
     cancel: Arc<AtomicBool>,
     post: Post,
@@ -790,7 +859,7 @@ async fn run_batch(
                     continue;
                 }
                 post(UiEvent::Job { job_id: job.job_id, key: job.key.clone(), update: JobUpdate::Started });
-                let update = delete_one(&session, &job, consolidate, &cancel, post).await;
+                let update = run_one(&session, &job, &cancel, post).await;
                 tally.count(&update);
                 post(UiEvent::Job { job_id: job.job_id, key: job.key, update });
             }
@@ -814,27 +883,40 @@ async fn run_batch(
     });
 }
 
-/// Remove one snapshot and follow its task to the end. Returns the final job state.
-async fn delete_one(
-    session: &Session,
-    job: &JobSpec,
-    consolidate: bool,
-    cancel: &AtomicBool,
-    post: Post,
-) -> JobUpdate {
+/// Start a job's task on vCenter.
+async fn start_task(client: &Arc<Client>, job: &JobSpec) -> Result<vim_rs::types::structs::ManagedObjectReference, client::Error> {
+    match &job.op {
+        JobOp::Remove { snap_id, consolidate, .. } => {
+            VirtualMachineSnapshot::new(client.clone(), snap_id).remove_snapshot_task(false, Some(*consolidate)).await
+        }
+        JobOp::Create { name, description, memory, quiesce } => {
+            let description = Some(description.as_str()).filter(|d| !d.is_empty());
+            VirtualMachine::new(client.clone(), &job.vm_id)
+                .create_snapshot_task(name, description, *memory, *quiesce)
+                .await
+        }
+    }
+}
+
+/// Run one job (remove or create a snapshot) and follow its task to the end. Returns the final
+/// job state.
+async fn run_one(session: &Session, job: &JobSpec, cancel: &AtomicBool, post: Post) -> JobUpdate {
     let report = |percent: Option<i32>, status: String| {
         post(UiEvent::Job { job_id: job.job_id, key: job.key.clone(), update: JobUpdate::Progress { percent, status } })
+    };
+    let (verb, running) = match job.op {
+        JobOp::Remove { .. } => ("removal", "Removing snapshot…"),
+        JobOp::Create { .. } => ("snapshot creation", "Creating snapshot…"),
     };
 
     let Some(mut lease) = session.current().await else {
         return JobUpdate::Failed("Not started: disconnected".into());
     };
 
-    // Start the removal. A NotAuthenticated fault means vCenter rejected the call before doing
-    // anything, so retrying with a renewed session is safe.
+    // Start the task. A NotAuthenticated fault means vCenter rejected the call before doing
+    // anything, so retrying with a renewed session is safe (and can't create a duplicate).
     let task_ref = loop {
-        let snap = VirtualMachineSnapshot::new(lease.client.clone(), &job.snap_id);
-        match snap.remove_snapshot_task(false, Some(consolidate)).await {
+        match start_task(&lease.client, job).await {
             Ok(t) => break t,
             Err(e) if is_not_authenticated(&e) => {
                 report(None, WAITING_FOR_SIGN_IN.into());
@@ -847,7 +929,7 @@ async fn delete_one(
                     return JobUpdate::Cancelled;
                 }
             }
-            Err(e) => return JobUpdate::Failed(format!("Could not start removal: {e}")),
+            Err(e) => return JobUpdate::Failed(format!("Could not start {verb}: {e}")),
         }
     };
 
@@ -868,7 +950,7 @@ async fn delete_one(
                 last = None;
                 match session.renew_after(lease.generation).await {
                     Some(l) => lease = l,
-                    None => return JobUpdate::Unknown("Unknown: disconnected while removing. Refresh to check".into()),
+                    None => return JobUpdate::Unknown("Unknown: disconnected while the task was running. Refresh to check".into()),
                 }
                 continue;
             }
@@ -895,7 +977,7 @@ async fn delete_one(
                     .as_ref()
                     .and_then(|d| d.message.clone())
                     .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| "Removing snapshot…".to_string());
+                    .unwrap_or_else(|| running.to_string());
                 (info.progress, msg)
             }
             TaskInfoStateEnum::Other_(s) => (info.progress, s.clone()),
@@ -955,8 +1037,7 @@ mod tests {
             vc: vc.into(),
             key: SnapshotEntry::make_key(vc, &format!("snapshot-{id}")),
             vm_id: vm.into(),
-            snap_id: format!("snapshot-{id}"),
-            depth,
+            op: JobOp::Remove { snap_id: format!("snapshot-{id}"), depth, consolidate: true },
         }
     }
 

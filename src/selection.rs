@@ -1,17 +1,113 @@
-//! Search, sort and multi-selection over the flattened snapshot list. Pure logic, no UI types.
+//! Search, sort and multi-selection over a list of items from one or more vCenters. Pure logic,
+//! no UI types.
 //!
-//! Entries from several vCenters live side by side. Everything is keyed by
-//! [`SnapshotEntry::key`] (vCenter + snapshot id), never by the bare snapshot id, which is only
-//! unique within one vCenter.
+//! The same logic drives the snapshot table ([`SnapshotEntry`]) and the VM picker used when
+//! creating snapshots ([`VmEntry`]). Entries from several vCenters live side by side, and
+//! everything is keyed by [`Item::key`] (vCenter + managed object id), never by the bare id,
+//! which is only unique within one vCenter.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
-use crate::vcenter::SnapshotEntry;
+use crate::vcenter::{SnapshotEntry, VmEntry};
 
-#[derive(Default)]
-pub struct Selection {
-    pub entries: Vec<SnapshotEntry>,
-    /// Selected snapshot keys. Kept independently of the filter so selection survives searching.
+/// Something the list can search, sort and select.
+pub trait Item: Clone {
+    /// Unique across vCenters.
+    fn key(&self) -> &str;
+    fn vc(&self) -> &str;
+    /// The VM this item belongs to, as (vCenter, VM id).
+    fn vm(&self) -> (&str, &str);
+    /// Lower-cased text matched by plain search terms (includes the tag keys).
+    fn haystack(&self) -> &str;
+    /// Lower-cased `category/name` of each tag, matched by `tag:` terms.
+    fn tag_keys(&self) -> &[String];
+    /// False when the item's vCenter could not supply tags.
+    fn tags_loaded(&self) -> bool;
+    /// For the "older than" filter; items without an age always pass it.
+    fn age_days(&self) -> Option<i64> {
+        None
+    }
+    /// Order by the given sort column.
+    fn compare(&self, other: &Self, column: i32) -> Ordering;
+}
+
+fn lower_cmp(a: &str, b: &str) -> Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+impl Item for SnapshotEntry {
+    fn key(&self) -> &str {
+        &self.key
+    }
+    fn vc(&self) -> &str {
+        &self.vc
+    }
+    fn vm(&self) -> (&str, &str) {
+        (&self.vc, &self.vm_id)
+    }
+    fn haystack(&self) -> &str {
+        &self.haystack
+    }
+    fn tag_keys(&self) -> &[String] {
+        &self.tag_keys
+    }
+    fn tags_loaded(&self) -> bool {
+        self.tags_loaded
+    }
+    fn age_days(&self) -> Option<i64> {
+        Some(self.age_days)
+    }
+    fn compare(&self, b: &Self, column: i32) -> Ordering {
+        match column {
+            0 => lower_cmp(&self.vm_name, &b.vm_name),
+            1 => lower_cmp(&self.name, &b.name),
+            2 => self.created_ts.cmp(&b.created_ts),
+            // "Age" ascending = newest first, the inverse of "Created".
+            3 => b.created_ts.cmp(&self.created_ts),
+            4 => self.power.cmp(&b.power),
+            6 => self.tag_keys.cmp(&b.tag_keys),
+            7 => self.vc.cmp(&b.vc).then_with(|| lower_cmp(&self.vm_name, &b.vm_name)),
+            _ => lower_cmp(&self.description, &b.description),
+        }
+    }
+}
+
+impl Item for VmEntry {
+    fn key(&self) -> &str {
+        &self.key
+    }
+    fn vc(&self) -> &str {
+        &self.vc
+    }
+    fn vm(&self) -> (&str, &str) {
+        (&self.vc, &self.vm_id)
+    }
+    fn haystack(&self) -> &str {
+        &self.haystack
+    }
+    fn tag_keys(&self) -> &[String] {
+        &self.tag_keys
+    }
+    fn tags_loaded(&self) -> bool {
+        self.tags_loaded
+    }
+    /// Columns: 0 name, 4 power, 6 tags, 7 vCenter, 8 snapshot count.
+    fn compare(&self, b: &Self, column: i32) -> Ordering {
+        let by_name = || lower_cmp(&self.name, &b.name).then_with(|| self.vm_id.cmp(&b.vm_id));
+        match column {
+            4 => self.power.cmp(&b.power).then_with(by_name),
+            6 => self.tag_keys.cmp(&b.tag_keys).then_with(by_name),
+            7 => self.vc.cmp(&b.vc).then_with(by_name),
+            8 => self.snapshot_count.cmp(&b.snapshot_count).then_with(by_name),
+            _ => by_name(),
+        }
+    }
+}
+
+pub struct Selection<T: Item = SnapshotEntry> {
+    pub entries: Vec<T>,
+    /// Selected keys. Kept independently of the filter so selection survives searching.
     pub selected: HashSet<String>,
     /// Indices into `entries` that are currently visible, in display order.
     pub visible: Vec<usize>,
@@ -22,7 +118,7 @@ pub struct Selection {
     /// Set by `apply`: the search has `tag:` terms. Entries whose vCenter could not supply tags
     /// can't be evaluated against them, so they are hidden (fail closed).
     tag_terms_active: bool,
-    /// Set by `apply`: vCenters whose snapshots are hidden because the search has `tag:` terms
+    /// Set by `apply`: vCenters whose entries are hidden because the search has `tag:` terms
     /// but their tags are unavailable.
     pub tag_hidden_vcs: Vec<String>,
     /// Set by `apply`: vCenters without tags while the search has plain terms, so those terms
@@ -30,9 +126,25 @@ pub struct Selection {
     pub plain_terms_untagged_vcs: Vec<String>,
 }
 
+impl<T: Item> Default for Selection<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            visible: Vec::new(),
+            anchor: None,
+            sort_column: 0,
+            sort_ascending: true,
+            tag_terms_active: false,
+            tag_hidden_vcs: Vec::new(),
+            plain_terms_untagged_vcs: Vec::new(),
+        }
+    }
+}
+
 /// One search term (already lower-cased).
 enum Term {
-    /// Substring of VM name, snapshot name, description, power state or any tag.
+    /// Substring of the item's search text (names, description, power state, tags).
     Text(String),
     /// `tag:x`: substring of a tag's `category/name`. A bare `tag:` matches any tagged VM.
     Tag(String),
@@ -41,12 +153,12 @@ enum Term {
 }
 
 impl Term {
-    fn matches(&self, e: &SnapshotEntry) -> bool {
+    fn matches(&self, e: &impl Item) -> bool {
         match self {
-            Term::Text(t) => e.haystack.contains(t.as_str()),
-            Term::Tag(t) if t.is_empty() => !e.tag_keys.is_empty(),
-            Term::Tag(t) => e.tag_keys.iter().any(|k| k.contains(t.as_str())),
-            Term::Vc(t) => e.vc.contains(t.as_str()),
+            Term::Text(t) => e.haystack().contains(t.as_str()),
+            Term::Tag(t) if t.is_empty() => !e.tag_keys().is_empty(),
+            Term::Tag(t) => e.tag_keys().iter().any(|k| k.contains(t.as_str())),
+            Term::Vc(t) => e.vc().contains(t.as_str()),
         }
     }
 }
@@ -80,34 +192,43 @@ pub struct Filter<'a> {
     pub only_selected: bool,
 }
 
-impl Selection {
+impl<T: Item> Selection<T> {
     pub fn new() -> Self {
-        Self { sort_ascending: true, ..Default::default() }
+        Self::default()
     }
 
     /// Replace the entries of one vCenter (after a refresh), dropping selections for its
-    /// snapshots that vanished. Other vCenters' entries and selections are untouched.
-    pub fn set_entries_for(&mut self, vc: &str, entries: Vec<SnapshotEntry>) {
-        debug_assert!(entries.iter().all(|e| e.vc == vc));
-        let keys: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+    /// entries that vanished. Other vCenters' entries and selections are untouched.
+    pub fn set_entries_for(&mut self, vc: &str, entries: Vec<T>) {
+        debug_assert!(entries.iter().all(|e| e.vc() == vc));
+        let keys: HashSet<&str> = entries.iter().map(|e| e.key()).collect();
         let old_keys: HashSet<String> =
-            self.entries.iter().filter(|e| e.vc == vc).map(|e| e.key.clone()).collect();
+            self.entries.iter().filter(|e| e.vc() == vc).map(|e| e.key().to_string()).collect();
         self.selected.retain(|k| !old_keys.contains(k) || keys.contains(k.as_str()));
-        self.entries.retain(|e| e.vc != vc);
+        self.entries.retain(|e| e.vc() != vc);
         self.entries.extend(entries);
         self.anchor = None;
     }
 
     /// Forget a disconnected vCenter's entries and selections.
     pub fn remove_vcenter(&mut self, vc: &str) {
-        let gone: HashSet<String> = self.entries.iter().filter(|e| e.vc == vc).map(|e| e.key.clone()).collect();
+        let gone: HashSet<String> =
+            self.entries.iter().filter(|e| e.vc() == vc).map(|e| e.key().to_string()).collect();
         self.selected.retain(|k| !gone.contains(k));
-        self.entries.retain(|e| e.vc != vc);
+        self.entries.retain(|e| e.vc() != vc);
         self.anchor = None;
     }
 
-    pub fn remove_snapshot(&mut self, key: &str) {
-        self.entries.retain(|e| e.key != key);
+    /// Forget everything (last vCenter disconnected).
+    pub fn reset(&mut self) {
+        self.entries.clear();
+        self.selected.clear();
+        self.visible.clear();
+        self.anchor = None;
+    }
+
+    pub fn remove_key(&mut self, key: &str) {
+        self.entries.retain(|e| e.key() != key);
         self.selected.remove(key);
         self.anchor = None;
     }
@@ -136,8 +257,7 @@ impl Selection {
         let has_tag_terms = include.iter().chain(&exclude).any(|t| matches!(t, Term::Tag(_)));
         let has_plain_terms = include.iter().chain(&exclude).any(|t| matches!(t, Term::Text(_)));
         self.tag_terms_active = has_tag_terms;
-        let untagged: BTreeSet<&str> =
-            self.entries.iter().filter(|e| !e.tags_loaded).map(|e| e.vc.as_str()).collect();
+        let untagged: BTreeSet<&str> = self.entries.iter().filter(|e| !e.tags_loaded()).map(|e| e.vc()).collect();
         self.tag_hidden_vcs =
             if has_tag_terms { untagged.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
         self.plain_terms_untagged_vcs =
@@ -150,11 +270,11 @@ impl Selection {
             .filter(|(_, e)| {
                 // Without tag data, `tag:x` would match nothing and `-tag:x` would exclude
                 // nothing; either way the result would not be what the user asked for.
-                !(has_tag_terms && !e.tags_loaded)
-                    && include.iter().all(|t| t.matches(e))
-                    && !exclude.iter().any(|t| t.matches(e))
-                    && e.age_days >= f.min_age_days
-                    && (!f.only_selected || self.selected.contains(&e.key))
+                !(has_tag_terms && !e.tags_loaded())
+                    && include.iter().all(|t| t.matches(*e))
+                    && !exclude.iter().any(|t| t.matches(*e))
+                    && e.age_days().is_none_or(|age| age >= f.min_age_days)
+                    && (!f.only_selected || self.selected.contains(e.key()))
             })
             .map(|(i, _)| i)
             .collect();
@@ -163,14 +283,14 @@ impl Selection {
         self.anchor = None;
     }
 
-    /// Selected snapshots that the current `tag:` terms can't be evaluated against (their
-    /// vCenter has no tags). While non-zero, deletion must be blocked: we can't tell whether the
-    /// user's tag filter was meant to exclude them.
+    /// Selected entries that the current `tag:` terms can't be evaluated against (their vCenter
+    /// has no tags). While non-zero, acting on the selection must be blocked: we can't tell
+    /// whether the user's tag filter was meant to exclude them.
     pub fn tag_blocked_selected(&self) -> usize {
         if !self.tag_terms_active {
             return 0;
         }
-        self.selected_entries().filter(|e| !e.tags_loaded).count()
+        self.selected_entries().filter(|e| !e.tags_loaded()).count()
     }
 
     /// Clicking the active column flips direction; a new column starts ascending.
@@ -185,29 +305,17 @@ impl Selection {
 
     fn sort_visible(&mut self) {
         let entries = &self.entries;
-        let asc = self.sort_ascending;
-        let col = self.sort_column;
-        // Stable sort on top of tree order, so snapshots of a VM keep their hierarchy when
+        let (asc, col) = (self.sort_ascending, self.sort_column);
+        // Stable sort on top of load order, so snapshots of a VM keep their tree order when
         // sorting by VM.
         self.visible.sort_by(|&a, &b| {
-            let (a, b) = (&entries[a], &entries[b]);
-            let ord = match col {
-                0 => a.vm_name.to_lowercase().cmp(&b.vm_name.to_lowercase()),
-                1 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                2 | 3 => a.created_ts.cmp(&b.created_ts),
-                4 => a.power.cmp(&b.power),
-                6 => a.tag_keys.cmp(&b.tag_keys),
-                7 => a.vc.cmp(&b.vc).then_with(|| a.vm_name.to_lowercase().cmp(&b.vm_name.to_lowercase())),
-                _ => a.description.to_lowercase().cmp(&b.description.to_lowercase()),
-            };
-            // "Age" ascending = newest first, the inverse of "Created".
-            let ord = if col == 3 { ord.reverse() } else { ord };
+            let ord = entries[a].compare(&entries[b], col);
             if asc { ord } else { ord.reverse() }
         });
     }
 
     pub fn is_selected(&self, entry_idx: usize) -> bool {
-        self.selected.contains(&self.entries[entry_idx].key)
+        self.selected.contains(self.entries[entry_idx].key())
     }
 
     /// Handle a click on visible row `row`. Returns the visible rows whose state changed.
@@ -233,8 +341,8 @@ impl Selection {
 
     /// Returns true if the row's state changed.
     fn set_row(&mut self, row: usize, selected: bool) -> bool {
-        let key = &self.entries[self.visible[row]].key;
-        if selected { self.selected.insert(key.clone()) } else { self.selected.remove(key) }
+        let key = self.entries[self.visible[row]].key();
+        if selected { self.selected.insert(key.to_string()) } else { self.selected.remove(key) }
     }
 
     pub fn select_visible(&mut self) {
@@ -260,19 +368,21 @@ impl Selection {
         self.selected.clear();
     }
 
-    pub fn selected_entries(&self) -> impl Iterator<Item = &SnapshotEntry> {
-        self.entries.iter().filter(|e| self.selected.contains(&e.key))
+    pub fn selected_entries(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().filter(|e| self.selected.contains(e.key()))
     }
 
     /// VMs are identified by (vCenter, VM id): `vm-12` on two vCenters is two VMs.
     pub fn selected_vm_count(&self) -> usize {
-        self.selected_entries().map(|e| (e.vc.as_str(), e.vm_id.as_str())).collect::<HashSet<_>>().len()
+        self.selected_entries().map(|e| e.vm()).collect::<HashSet<_>>().len()
     }
 
     pub fn selected_visible_count(&self) -> usize {
         self.visible.iter().filter(|&&i| self.is_selected(i)).count()
     }
+}
 
+impl Selection<SnapshotEntry> {
     /// A snapshot (copy) of everything that is selected, for the pre-deletion review. Each item
     /// is flagged `true` when the current filter hides it. Ordered by vCenter, then VM name, then
     /// tree order, so a VM's snapshots appear together.
@@ -294,6 +404,7 @@ impl Selection {
         out
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -469,7 +580,7 @@ mod tests {
         assert_eq!(s.selected_vm_count(), 1);
         // Removing vc1's snapshot leaves vc2's alone.
         let key = review[0].0.key.clone();
-        s.remove_snapshot(&key);
+        s.remove_key(&key);
         assert_eq!(s.entries.len(), 1);
         assert_eq!(s.entries[0].vc, "vc2");
         assert!(s.selected.is_empty());
@@ -549,5 +660,82 @@ mod tests {
         s.select_visible();
         s.set_entries_for("vc1", vec![entry("web01", "pre-patch", 40)]);
         assert_eq!(s.selected.len(), 1);
+    }
+
+    fn vm(vc: &str, name: &str, power: &str, snapshots: usize, tags: Option<&[(&str, &str)]>) -> VmEntry {
+        let vm_id = format!("vm-{name}");
+        let mut v = VmEntry {
+            vc: vc.into(),
+            key: SnapshotEntry::make_key(vc, &vm_id),
+            vm_id,
+            name: name.into(),
+            power: power.into(),
+            snapshot_count: snapshots,
+            tags_loaded: tags.is_some(),
+            tags: Vec::new(),
+            tag_keys: Vec::new(),
+            haystack: format!("{name} {power}").to_lowercase(),
+        };
+        if let Some(t) = tags {
+            let t: Vec<VmTag> = t.iter().map(|(c, n)| VmTag { category: c.to_string(), name: n.to_string() }).collect();
+            // Same tag handling as snapshots, via the shared search.
+            v.tags = t.iter().map(|t| t.name.clone()).collect();
+            v.tag_keys = t.iter().map(|t| format!("{}/{}", t.category, t.name).to_lowercase()).collect();
+            for k in &v.tag_keys {
+                v.haystack.push(' ');
+                v.haystack.push_str(k);
+            }
+        }
+        v
+    }
+
+    fn vm_names(s: &Selection<VmEntry>) -> Vec<&str> {
+        s.visible.iter().map(|&i| s.entries[i].name.as_str()).collect()
+    }
+
+    #[test]
+    fn vm_picker_search_sort_and_selection() {
+        let mut s: Selection<VmEntry> = Selection::new();
+        s.set_entries_for(
+            "vc1",
+            vec![
+                vm("vc1", "web02", "On", 3, Some(&[("Env", "prod")])),
+                vm("vc1", "Web01", "Off", 0, Some(&[("Env", "prod")])),
+                vm("vc1", "db01", "On", 1, Some(&[("Env", "test")])),
+            ],
+        );
+        s.set_entries_for("vc2", vec![vm("vc2", "web03", "On", 0, Some(&[]))]);
+        // Name sort is case-insensitive; same-id VMs on two vCenters are distinct.
+        s.apply(&filter(""));
+        assert_eq!(vm_names(&s), ["db01", "Web01", "web02", "web03"]);
+        s.apply(&filter("tag:prod"));
+        assert_eq!(vm_names(&s), ["Web01", "web02"]);
+        s.select_visible();
+        // Sort by snapshot count, descending.
+        s.toggle_sort(8);
+        s.toggle_sort(8);
+        s.apply(&filter("web"));
+        // Descending reverses the name tie-break too.
+        assert_eq!(vm_names(&s), ["web02", "web03", "Web01"]);
+        assert_eq!(s.selected_vm_count(), 2);
+        assert_eq!(s.selected_visible_count(), 2);
+        // A refresh keeps selections of VMs that still exist.
+        s.set_entries_for("vc1", vec![vm("vc1", "web02", "On", 4, Some(&[]))]);
+        assert_eq!(s.selected.len(), 1);
+        s.remove_vcenter("vc1");
+        assert!(s.selected.is_empty());
+    }
+
+    #[test]
+    fn vm_picker_fails_closed_without_tags() {
+        let mut s: Selection<VmEntry> = Selection::new();
+        s.set_entries_for("vc1", vec![vm("vc1", "a", "On", 0, Some(&[("Env", "prod")]))]);
+        s.set_entries_for("vc2", vec![vm("vc2", "b", "On", 0, None)]);
+        s.apply(&filter(""));
+        s.select_visible();
+        s.apply(&filter("-tag:prod"));
+        assert!(vm_names(&s).is_empty(), "vc2 can't be checked against the tag term");
+        assert_eq!(s.tag_hidden_vcs, ["vc2"]);
+        assert_eq!(s.tag_blocked_selected(), 1, "creating must be blocked");
     }
 }

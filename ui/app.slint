@@ -17,6 +17,7 @@ export struct SnapshotRow {
 
 // state: 0 = waiting, 1 = running, 2 = succeeded, 3 = failed, 4 = cancelled, 5 = unknown
 export struct JobRow {
+    action: string,     // "Delete" or "Create"
     vc: string,
     vm: string,
     name: string,
@@ -24,6 +25,16 @@ export struct JobRow {
     indeterminate: bool,
     status: string,
     state: int,
+}
+
+// One VM in the "Create snapshots" picker.
+export struct VmRow {
+    vc: string,
+    vm: string,
+    power: string,
+    snapshots: int,
+    tags: string,
+    selected: bool,
 }
 
 // One connected vCenter. state: 0 = loading, 1 = ready, 2 = load failed
@@ -145,7 +156,7 @@ component Badge inherits Rectangle {
 
 component ConnectionChip inherits Rectangle {
     in property <ConnectionRow> conn;
-    in property <bool> busy; // deletions running: no disconnecting
+    in property <bool> busy; // snapshot tasks running: no disconnecting
     callback refresh();
     callback disconnect();
 
@@ -365,6 +376,267 @@ component ConfirmDialog inherits Rectangle {
     }
 }
 
+// Coloured notice box used in dialogs. kind: 0 = info, 1 = warning, 2 = error
+component Notice inherits Rectangle {
+    in property <string> text;
+    in property <int> kind: 1;
+    property <color> tone: root.kind == 0 ? #0078d4 : (root.kind == 1 ? #ca5010 : #d13438);
+    background: root.tone.with-alpha(0.13);
+    border-color: root.tone;
+    border-width: 1px;
+    border-radius: 4px;
+    height: notice-text.preferred-height + 12px;
+    notice-text := Text {
+        x: 10px;
+        width: parent.width - 20px;
+        wrap: word-wrap;
+        text: root.text;
+    }
+}
+
+// Pick VMs and take a snapshot of each. Any VM can be picked, not only those that already
+// have snapshots; templates are left out (they can't be snapshotted).
+component CreateDialog inherits Rectangle {
+    in property <[VmRow]> items;
+    in property <bool> multi-vc;
+    in-out property <string> snap-name;
+    in-out property <string> description;
+    in-out property <bool> memory;
+    in-out property <bool> quiesce;
+    in-out property <string> search;
+    in-out property <bool> only-selected;
+    in property <int> total-count;
+    in property <int> visible-count;
+    in property <int> selected-count;
+    in property <int> selected-visible-count;
+    in property <int> selected-off-count;    // selected VMs not powered on
+    in property <int> selected-vc-count;
+    in property <int> tag-blocked;           // selected VMs the tag: terms can't be checked on
+    in property <string> tag-hidden-vcs;
+    in property <string> plain-untagged-vcs;
+    in property <int> sort-column;
+    in property <bool> sort-ascending;
+    in property <bool> jobs-running;
+    in property <string> error;
+    callback filter-changed();
+    callback row-clicked(int, bool);
+    callback sort-by(int);
+    callback select-visible();
+    callback deselect-visible();
+    callback clear-selection();
+    callback confirm();
+    callback cancel();
+
+    background: #00000088;
+    TouchArea { } // swallow clicks behind the dialog
+
+    Rectangle {
+        width: min(root.width - 48px, 1100px);
+        height: min(root.height - 48px, 780px);
+        background: Palette.background;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000066;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            Text {
+                text: "Create snapshots";
+                font-size: 18px;
+                font-weight: 700;
+            }
+
+            // ---- snapshot settings ----
+            GridLayout {
+                spacing: 8px;
+                Row {
+                    Text { text: "Name:"; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.snap-name;
+                        placeholder-text: "Snapshot name (required)";
+                    }
+                }
+                Row {
+                    Text { text: "Description:"; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.description;
+                        placeholder-text: "Optional, e.g. why it was taken and when it can be removed";
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 16px;
+                CheckBox {
+                    text: "Include VM memory";
+                    checked <=> root.memory;
+                }
+                CheckBox {
+                    text: "Quiesce guest file system (needs VMware Tools)";
+                    checked <=> root.quiesce;
+                    // vCenter ignores quiescing when memory is included.
+                    enabled: !root.memory;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            // ---- VM picker ----
+            HorizontalLayout {
+                spacing: 10px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.search;
+                    placeholder-text: root.multi-vc
+                        ? "Search VMs by name, power state or tag…   tag:lab.linux   vc:prod   -exclude"
+                        : "Search VMs by name, power state or tag…   tag:lab.linux   tag:\"with spaces\"   -exclude";
+                    edited => { root.filter-changed(); }
+                }
+                CheckBox {
+                    text: "Selected only";
+                    checked <=> root.only-selected;
+                    toggled => { root.filter-changed(); }
+                }
+            }
+            if root.tag-hidden-vcs != "": Notice {
+                kind: 2;
+                text: "Tags could not be loaded from " + root.tag-hidden-vcs + ", so the tag: terms can't be evaluated there and its VMs are hidden."
+                    + (root.tag-blocked > 0 ? " Creating is disabled because " + root.tag-blocked + " selected VM(s) come from there." : "")
+                    + " Refresh to retry loading tags, or remove the tag: terms.";
+            }
+            if root.tag-hidden-vcs == "" && root.plain-untagged-vcs != "": Notice {
+                text: "Tags are unavailable from " + root.plain-untagged-vcs + ": there, search terms match only VM names and power states, not tags.";
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "Select all shown (" + root.visible-count + ")";
+                    enabled: root.visible-count > 0;
+                    clicked => { root.select-visible(); }
+                }
+                Button {
+                    text: "Deselect shown";
+                    enabled: root.selected-visible-count > 0;
+                    clicked => { root.deselect-visible(); }
+                }
+                Button {
+                    text: "Clear selection";
+                    enabled: root.selected-count > 0;
+                    clicked => { root.clear-selection(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.selected-count + " of " + root.total-count + " VM(s) selected • " + root.visible-count + " shown";
+                        opacity: 0.85;
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 4px;
+                clip: true;
+                VerticalLayout {
+                    Rectangle {
+                        height: 30px;
+                        background: Palette.alternate-background;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            Rectangle { width: 22px; }
+                            if root.multi-vc: HeaderCell { width: 190px; text: "vCenter"; column: 7; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                            HeaderCell { horizontal-stretch: 1; text: "Virtual machine"; column: 0; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                            HeaderCell { width: 90px; text: "Power"; column: 4; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                            HeaderCell { width: 100px; text: "Snapshots"; column: 8; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                            HeaderCell { width: 240px; text: "Tags"; column: 6; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.border; }
+                    if root.items.length == 0: Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            text: root.total-count == 0 ? "No virtual machines loaded." : "No virtual machines match the search.";
+                            opacity: 0.7;
+                        }
+                    }
+                    if root.items.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for item[i] in root.items: Rectangle {
+                            height: 26px;
+                            background: item.selected ? Palette.selection-background.with-alpha(0.35)
+                                : (vm-ta.has-hover ? Palette.alternate-background : (mod(i, 2) == 1 ? Palette.alternate-background.with-alpha(0.4) : transparent));
+                            vm-ta := TouchArea {
+                                pointer-event(e) => {
+                                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                        root.row-clicked(i, e.modifiers.shift);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    width: 22px;
+                                    alignment: center;
+                                    SelectBox { checked: item.selected; }
+                                }
+                                if root.multi-vc: Text { width: 190px; text: item.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
+                                Text { horizontal-stretch: 1; text: item.vm; vertical-alignment: center; overflow: elide; }
+                                Text { width: 90px; text: item.power; vertical-alignment: center; overflow: elide; }
+                                Text { width: 100px; text: item.snapshots; vertical-alignment: center; opacity: item.snapshots > 0 ? 1 : 0.6; }
+                                Text { width: 240px; text: item.tags; vertical-alignment: center; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- what will happen ----
+            if root.selected-count > root.selected-visible-count: Notice {
+                text: (root.selected-count - root.selected-visible-count) + " selected VM(s) are hidden by the search and will be included. Tick \"Selected only\" to review them.";
+            }
+            if root.selected-vc-count > 1: Notice {
+                kind: 0;
+                text: "The selected VMs span " + root.selected-vc-count + " vCenters.";
+            }
+            if root.selected-off-count > 0 && (root.memory || root.quiesce): Notice {
+                kind: 0;
+                text: root.selected-off-count + " selected VM(s) are not powered on, so they get a plain disk snapshot (no memory or quiescing).";
+            }
+            if root.memory && root.selected-count > root.selected-off-count: Notice {
+                kind: 0;
+                text: "Including memory makes each powered-on VM pause briefly while its memory is saved, and the snapshot takes up as much extra space as the VM's memory.";
+            }
+            if root.error != "": Text {
+                text: root.error;
+                color: #d13438;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+                Button {
+                    text: "Create snapshot on " + root.selected-count + " VM(s)";
+                    primary: true;
+                    enabled: root.selected-count > 0 && root.snap-name != "" && root.tag-blocked == 0 && !root.jobs-running;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
 // Shown when vCenter reports the session is no longer authenticated (e.g. it reached the
 // maximum session lifetime). Operations on that vCenter pause until the user signs in again.
 component ReauthDialog inherits Rectangle {
@@ -374,7 +646,7 @@ component ReauthDialog inherits Rectangle {
     in-out property <string> password;
     in property <bool> busy;
     in property <string> error;
-    in property <bool> deleting;
+    in property <bool> jobs-running;
     callback submit();
     callback disconnect();
 
@@ -406,7 +678,7 @@ component ReauthDialog inherits Rectangle {
             Text {
                 wrap: word-wrap;
                 text: "This vCenter no longer accepts the session (it may have reached its maximum lifetime). Sign in again to continue."
-                    + (root.deleting ? " Removals already running on vCenter carry on; waiting ones resume after you sign in." : "");
+                    + (root.jobs-running ? " Tasks already running on vCenter carry on; waiting ones resume after you sign in." : "");
             }
             if root.queued > 0: Text {
                 wrap: word-wrap;
@@ -454,8 +726,8 @@ component ReauthDialog inherits Rectangle {
                     clicked => { root.submit(); }
                 }
             }
-            if root.deleting: Text {
-                text: "Disconnecting this vCenter stops its waiting removals. Ones already running on it still finish, but their result won't be shown here. Other vCenters are not affected.";
+            if root.jobs-running: Text {
+                text: "Disconnecting this vCenter stops its waiting snapshot tasks. Ones already running on it still finish, but their result won't be shown here. Other vCenters are not affected.";
                 wrap: word-wrap;
                 font-size: 11px;
                 opacity: 0.75;
@@ -621,9 +893,9 @@ export component AppWindow inherits Window {
     in-out property <length> col-power: 90px;
     in-out property <length> col-tags: 180px;
 
-    // ---- deletion ----
+    // ---- snapshot tasks (deletions and creations) ----
     in property <[JobRow]> jobs;
-    in property <bool> deleting;
+    in property <bool> jobs-running;   // a batch is in progress (one at a time)
     in property <string> jobs-summary;
     in-out property <bool> consolidate: true;
     in-out property <int> parallel-vms: 4;
@@ -645,6 +917,38 @@ export component AppWindow inherits Window {
     in-out property <string> reauth-password;
     in property <bool> reauth-busy;
     in property <string> reauth-error;
+
+    // ---- creating snapshots ----
+    in-out property <bool> show-create: false;
+    in property <[VmRow]> vm-rows;
+    in-out property <string> create-name;
+    in-out property <string> create-description;
+    in-out property <bool> create-memory: false;
+    in-out property <bool> create-quiesce: false;
+    in-out property <string> vm-search;
+    in-out property <bool> vm-only-selected: false;
+    in property <int> vm-total-count;
+    in property <int> vm-visible-count;
+    in property <int> vm-selected-count;
+    in property <int> vm-selected-visible-count;
+    in property <int> vm-selected-off-count;
+    in property <int> vm-selected-vc-count;
+    in property <int> vm-tag-blocked;
+    in property <string> vm-tag-hidden-vcs;
+    in property <string> vm-plain-untagged-vcs;
+    in property <int> vm-sort-column: 0;
+    in property <bool> vm-sort-ascending: true;
+    in property <string> create-error;
+
+    callback open-create();
+    callback cancel-create();
+    callback confirm-create();
+    callback vm-filter-changed();
+    callback vm-row-clicked(int, bool);
+    callback vm-sort-by(int);
+    callback vm-select-visible();
+    callback vm-deselect-visible();
+    callback vm-clear-selection();
 
     callback connect();
     callback add-vcenter();
@@ -713,7 +1017,7 @@ export component AppWindow inherits Window {
             }
             Button {
                 text: root.multi-vc ? "Disconnect all" : "Disconnect";
-                enabled: !root.deleting;
+                enabled: !root.jobs-running;
                 clicked => { root.disconnect-all(); }
             }
         }
@@ -724,7 +1028,7 @@ export component AppWindow inherits Window {
             alignment: start;
             for c in root.connections: ConnectionChip {
                 conn: c;
-                busy: root.deleting;
+                busy: root.jobs-running;
                 refresh => { root.refresh-host(c.host); }
                 disconnect => { root.disconnect-host(c.host); }
             }
@@ -949,9 +1253,14 @@ export component AppWindow inherits Window {
                 Text { text: root.status-text; opacity: 0.85; overflow: elide; }
             }
             Button {
+                text: "Create snapshots…";
+                enabled: !root.jobs-running;
+                clicked => { root.open-create(); }
+            }
+            Button {
                 text: "Delete selected (" + root.selected-count + ")";
                 primary: true;
-                enabled: root.selected-count > 0 && !root.deleting && root.tag-blocked-selected == 0;
+                enabled: root.selected-count > 0 && !root.jobs-running && root.tag-blocked-selected == 0;
                 clicked => { root.request-delete(); }
             }
         }
@@ -975,12 +1284,12 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         VerticalLayout {
                             alignment: center;
-                            Text { text: "Deletions — " + root.jobs-summary; font-weight: 600; }
+                            Text { text: "Snapshot tasks — " + root.jobs-summary; font-weight: 600; }
                         }
                         Rectangle { horizontal-stretch: 1; }
                         Button {
                             text: "Cancel waiting";
-                            enabled: root.deleting;
+                            enabled: root.jobs-running;
                             clicked => { root.cancel-pending(); }
                         }
                         Button {
@@ -998,6 +1307,13 @@ export component AppWindow inherits Window {
                             padding-left: 10px;
                             padding-right: 10px;
                             spacing: 10px;
+                            Text {
+                                width: 52px;
+                                text: job.action;
+                                vertical-alignment: center;
+                                font-weight: 600;
+                                color: job.action == "Delete" ? #d13438 : #0078d4;
+                            }
                             if root.multi-vc: Text { width: 170px; text: job.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
                             Text { width: 220px; text: job.vm; vertical-alignment: center; overflow: elide; }
                             Text { width: 240px; text: job.name; vertical-alignment: center; overflow: elide; }
@@ -1062,6 +1378,40 @@ export component AppWindow inherits Window {
         cancel => { root.cancel-delete(); }
     }
 
+    if root.show-create: CreateDialog {
+        width: 100%;
+        height: 100%;
+        items: root.vm-rows;
+        multi-vc: root.multi-vc;
+        snap-name <=> root.create-name;
+        description <=> root.create-description;
+        memory <=> root.create-memory;
+        quiesce <=> root.create-quiesce;
+        search <=> root.vm-search;
+        only-selected <=> root.vm-only-selected;
+        total-count: root.vm-total-count;
+        visible-count: root.vm-visible-count;
+        selected-count: root.vm-selected-count;
+        selected-visible-count: root.vm-selected-visible-count;
+        selected-off-count: root.vm-selected-off-count;
+        selected-vc-count: root.vm-selected-vc-count;
+        tag-blocked: root.vm-tag-blocked;
+        tag-hidden-vcs: root.vm-tag-hidden-vcs;
+        plain-untagged-vcs: root.vm-plain-untagged-vcs;
+        sort-column: root.vm-sort-column;
+        sort-ascending: root.vm-sort-ascending;
+        jobs-running: root.jobs-running;
+        error: root.create-error;
+        filter-changed => { root.vm-filter-changed(); }
+        row-clicked(i, shift) => { root.vm-row-clicked(i, shift); }
+        sort-by(c) => { root.vm-sort-by(c); }
+        select-visible => { root.vm-select-visible(); }
+        deselect-visible => { root.vm-deselect-visible(); }
+        clear-selection => { root.vm-clear-selection(); }
+        confirm => { root.confirm-create(); }
+        cancel => { root.cancel-create(); }
+    }
+
     if root.show-reauth: ReauthDialog {
         width: 100%;
         height: 100%;
@@ -1071,7 +1421,7 @@ export component AppWindow inherits Window {
         password <=> root.reauth-password;
         busy: root.reauth-busy;
         error: root.reauth-error;
-        deleting: root.deleting;
+        jobs-running: root.jobs-running;
         submit => { root.reauth(); }
         disconnect => { root.reauth-disconnect(); }
     }
