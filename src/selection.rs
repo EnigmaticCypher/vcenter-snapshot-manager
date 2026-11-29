@@ -7,7 +7,7 @@
 //! which is only unique within one vCenter.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::vcenter::{SnapshotEntry, VmEntry};
 
@@ -383,6 +383,16 @@ impl<T: Item> Selection<T> {
 }
 
 impl Selection<SnapshotEntry> {
+    /// VMs with more than one selected snapshot. A VM can only be reverted to one snapshot, so
+    /// reverting is blocked while this is non-zero.
+    pub fn revert_conflict_vms(&self) -> usize {
+        let mut per_vm: HashMap<(&str, &str), usize> = HashMap::new();
+        for e in self.selected_entries() {
+            *per_vm.entry(e.vm()).or_default() += 1;
+        }
+        per_vm.values().filter(|&&n| n > 1).count()
+    }
+
     /// A snapshot (copy) of everything that is selected, for the pre-deletion review. Each item
     /// is flagged `true` when the current filter hides it. Ordered by vCenter, then VM name, then
     /// tree order, so a VM's snapshots appear together.
@@ -426,6 +436,7 @@ mod tests {
             age_days: age,
             depth: 0,
             power: "On".into(),
+            snapshot_power: "Off".into(),
             is_current: false,
             tags_loaded: true,
             tags: Vec::new(),
@@ -737,5 +748,23 @@ mod tests {
         assert!(vm_names(&s).is_empty(), "vc2 can't be checked against the tag term");
         assert_eq!(s.tag_hidden_vcs, ["vc2"]);
         assert_eq!(s.tag_blocked_selected(), 1, "creating must be blocked");
+    }
+
+    #[test]
+    fn revert_needs_one_snapshot_per_vm() {
+        let mut s = sample(); // db01 has two snapshots
+        s.apply(&filter("pre-patch"));
+        s.select_visible(); // one per VM: web01, web02, db01
+        assert_eq!(s.revert_conflict_vms(), 0);
+        s.apply(&filter("backup"));
+        s.select_visible(); // db01's second snapshot
+        assert_eq!(s.revert_conflict_vms(), 1);
+        // Same VM id on another vCenter is a different VM.
+        s.clear();
+        s.set_entries_for("vc2", vec![entry_on("vc2", "db01", "x", 0)]);
+        s.apply(&filter("db01 -backup"));
+        s.select_visible();
+        assert_eq!(s.selected.len(), 2);
+        assert_eq!(s.revert_conflict_vms(), 0);
     }
 }

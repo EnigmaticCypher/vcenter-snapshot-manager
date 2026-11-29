@@ -212,7 +212,7 @@ component ConnectionChip inherits Rectangle {
     }
 }
 
-// One line of the pre-deletion review list. `hidden` = not shown by the current search/filter.
+// One line of the review list. `hidden` = not shown by the current search/filter.
 export struct ConfirmRow {
     vc: string,
     vm: string,
@@ -221,18 +221,51 @@ export struct ConfirmRow {
     age-days: int,
     is-current: bool,
     hidden: bool,
+    power: string,   // VM power state now
+    after: string,   // power state after reverting to this snapshot
 }
 
+// Coloured notice box used in dialogs. kind: 0 = info, 1 = warning, 2 = error
+component Notice inherits Rectangle {
+    in property <string> text;
+    in property <int> kind: 1;
+    in property <bool> bold: false;
+    property <color> tone: root.kind == 0 ? #0078d4 : (root.kind == 1 ? #ca5010 : #d13438);
+    background: root.tone.with-alpha(0.13);
+    border-color: root.tone;
+    border-width: 1px;
+    border-radius: 4px;
+    height: notice-text.preferred-height + 12px;
+    notice-text := Text {
+        x: 10px;
+        width: parent.width - 20px;
+        wrap: word-wrap;
+        text: root.text;
+        font-weight: root.bold ? 600 : 400;
+    }
+}
+
+// Review before a destructive batch. mode: 0 = delete the listed snapshots,
+// 1 = revert each listed VM to the listed snapshot.
 component ConfirmDialog inherits Rectangle {
+    in property <int> mode: 0;
     in property <[ConfirmRow]> items;
     in property <int> snapshot-count;
     in property <int> vm-count;
     in property <int> vc-count;
     in property <int> hidden-count;
+    in property <int> power-off-count;   // revert: VMs running now that will end up off
+    in property <int> power-off-disk-only-count; // ...of those, ones reverted to a disk-only snapshot
+    in property <int> disk-only-count;   // revert: VMs whose snapshot leaves them powered off
+    in-out property <bool> power-on;     // revert: power those VMs on afterwards
     in property <bool> consolidate;
+    in-out property <bool> safety;       // revert: take a safety snapshot first
     in-out property <bool> reviewed;
     callback confirm();
     callback cancel();
+    property <bool> revert: root.mode == 1;
+    // Running VMs left stopped: all of them, minus the disk-only ones that "Power on" covers.
+    property <int> stays-off: root.power-off-count - (root.power-on ? root.power-off-disk-only-count : 0);
 
     background: #00000088;
     TouchArea { } // swallow clicks behind the dialog
@@ -251,44 +284,38 @@ component ConfirmDialog inherits Rectangle {
             padding: 20px;
             spacing: 12px;
             Text {
-                text: "Review snapshots to delete";
+                text: root.revert ? "Review VMs to revert" : "Review snapshots to delete";
                 font-size: 18px;
                 font-weight: 700;
             }
-            Text {
+            if !root.revert: Text {
                 wrap: word-wrap;
                 text: "The following " + root.snapshot-count + " snapshot(s) on " + root.vm-count + " virtual machine(s)"
                     + (root.vc-count > 1 ? " across " + root.vc-count + " vCenters" : "")
                     + " will be permanently deleted. Only the snapshots listed here will be removed."
                     + (root.consolidate ? " Disks will be consolidated after removal." : " Disk consolidation is DISABLED.");
             }
-            if root.vc-count > 1: Rectangle {
-                background: #0078d4.with-alpha(0.12);
-                border-color: #0078d4;
-                border-width: 1px;
-                border-radius: 4px;
-                height: multi-text.preferred-height + 16px;
-                multi-text := Text {
-                    x: 10px;
-                    width: parent.width - 20px;
-                    wrap: word-wrap;
-                    font-weight: 600;
-                    text: "This deletion spans " + root.vc-count + " vCenters. Check the vCenter column: snapshots are listed grouped by vCenter.";
-                }
+            if root.revert: Text {
+                wrap: word-wrap;
+                text: "The following " + root.vm-count + " virtual machine(s)"
+                    + (root.vc-count > 1 ? " across " + root.vc-count + " vCenters" : "")
+                    + " will each be reverted to the snapshot listed next to it. Everything that changed on a VM since that snapshot was taken (disk contents, settings and running state) will be discarded."
+                    + " Each VM returns to the power state recorded in its snapshot (\"After revert\").";
             }
-            if root.hidden-count > 0: Rectangle {
-                background: #ca5010.with-alpha(0.15);
-                border-color: #ca5010;
-                border-width: 1px;
-                border-radius: 4px;
-                height: hidden-text.preferred-height + 16px;
-                hidden-text := Text {
-                    x: 10px;
-                    width: parent.width - 20px;
-                    wrap: word-wrap;
-                    font-weight: 600;
-                    text: "Warning: " + root.hidden-count + " of these snapshot(s) are NOT shown in the main list because of your current search or filter. They are marked \"Hidden\" below. Review them carefully.";
-                }
+            if root.vc-count > 1: Notice {
+                kind: 0;
+                bold: true;
+                text: "This " + (root.revert ? "revert" : "deletion") + " spans " + root.vc-count + " vCenters. Check the vCenter column: " + (root.revert ? "VMs" : "snapshots") + " are listed grouped by vCenter.";
+            }
+            if root.hidden-count > 0: Notice {
+                bold: true;
+                text: "Warning: " + root.hidden-count + " of these snapshot(s) are NOT shown in the main list because of your current search or filter. They are marked \"Hidden\" below. Review them carefully.";
+            }
+            if root.revert && root.stays-off > 0: Notice {
+                bold: true;
+                text: root.stays-off + " VM(s) are running now and will be STOPPED by the revert (see \"After revert\"), because their snapshot "
+                    + (root.power-on ? "was taken while the VM was suspended." : "has no memory state, or was taken while the VM was off or suspended.")
+                    + (!root.power-on && root.power-off-disk-only-count > 0 ? " Tick \"Power on\" below to start the disk-only ones again." : "");
             }
 
             // ---- the list ----
@@ -309,9 +336,11 @@ component ConfirmDialog inherits Rectangle {
                             Text { width: 44px; text: "#"; font-weight: 600; vertical-alignment: center; }
                             Text { width: 200px; text: "vCenter"; font-weight: 600; vertical-alignment: center; }
                             Text { width: 230px; text: "Virtual machine"; font-weight: 600; vertical-alignment: center; }
-                            Text { horizontal-stretch: 1; text: "Snapshot"; font-weight: 600; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: root.revert ? "Revert to snapshot" : "Snapshot"; font-weight: 600; vertical-alignment: center; }
                             Text { width: 140px; text: "Created"; font-weight: 600; vertical-alignment: center; }
-                            Text { width: 60px; text: "Age (d)"; font-weight: 600; vertical-alignment: center; }
+                            if !root.revert: Text { width: 60px; text: "Age (d)"; font-weight: 600; vertical-alignment: center; }
+                            if root.revert: Text { width: 70px; text: "Now"; font-weight: 600; vertical-alignment: center; }
+                            if root.revert: Text { width: 90px; text: "After revert"; font-weight: 600; vertical-alignment: center; }
                             Text { width: 64px; text: ""; }
                         }
                     }
@@ -335,7 +364,19 @@ component ConfirmDialog inherits Rectangle {
                                     overflow: elide;
                                 }
                                 Text { width: 140px; text: item.created; vertical-alignment: center; overflow: elide; }
-                                Text { width: 60px; text: item.age-days; vertical-alignment: center; }
+                                if !root.revert: Text { width: 60px; text: item.age-days; vertical-alignment: center; }
+                                if root.revert: Text { width: 70px; text: item.power; vertical-alignment: center; overflow: elide; }
+                                if root.revert: Text {
+                                    // A disk-only snapshot leaves the VM off, unless "Power on" is ticked.
+                                    property <string> after: root.power-on && item.after == "Off" ? "On" : item.after;
+                                    width: 90px;
+                                    text: root.power-on && item.after == "Off" ? "On (started)" : item.after;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    // Highlight a running VM that the revert will leave stopped.
+                                    color: item.power == "On" && self.after != "On" ? #ca5010 : Palette.foreground;
+                                    font-weight: item.power == "On" && self.after != "On" ? 600 : 400;
+                                }
                                 Text {
                                     width: 64px;
                                     text: item.hidden ? "Hidden" : "";
@@ -349,13 +390,25 @@ component ConfirmDialog inherits Rectangle {
                 }
             }
 
+            if root.revert: CheckBox {
+                text: "Take a disk-only snapshot of each VM's current state first (\"Before revert …\"); a VM is not reverted if this fails";
+                checked <=> root.safety;
+            }
+            if root.revert && root.disk-only-count > 0: CheckBox {
+                text: "Power on the " + root.disk-only-count + " VM(s) reverted to a disk-only snapshot afterwards (including any that are off now)";
+                checked <=> root.power-on;
+            }
             Text {
-                text: "This cannot be undone.";
-                color: #d13438;
+                text: root.revert && root.safety
+                    ? "Without the safety snapshot, each VM's current state could not be recovered."
+                    : "This cannot be undone.";
+                color: root.revert && root.safety ? Palette.foreground : #d13438;
                 font-weight: 600;
             }
             CheckBox {
-                text: "I have reviewed the list above and want to delete these " + root.snapshot-count + " snapshot(s)";
+                text: root.revert
+                    ? "I have reviewed the list above and want to revert these " + root.vm-count + " VM(s)"
+                    : "I have reviewed the list above and want to delete these " + root.snapshot-count + " snapshot(s)";
                 checked <=> root.reviewed;
             }
             HorizontalLayout {
@@ -366,31 +419,13 @@ component ConfirmDialog inherits Rectangle {
                     clicked => { root.cancel(); }
                 }
                 Button {
-                    text: "Delete " + root.snapshot-count + " snapshot(s)";
+                    text: root.revert ? "Revert " + root.vm-count + " VM(s)" : "Delete " + root.snapshot-count + " snapshot(s)";
                     primary: true;
                     enabled: root.reviewed;
                     clicked => { root.confirm(); }
                 }
             }
         }
-    }
-}
-
-// Coloured notice box used in dialogs. kind: 0 = info, 1 = warning, 2 = error
-component Notice inherits Rectangle {
-    in property <string> text;
-    in property <int> kind: 1;
-    property <color> tone: root.kind == 0 ? #0078d4 : (root.kind == 1 ? #ca5010 : #d13438);
-    background: root.tone.with-alpha(0.13);
-    border-color: root.tone;
-    border-width: 1px;
-    border-radius: 4px;
-    height: notice-text.preferred-height + 12px;
-    notice-text := Text {
-        x: 10px;
-        width: parent.width - 20px;
-        wrap: word-wrap;
-        text: root.text;
     }
 }
 
@@ -901,13 +936,20 @@ export component AppWindow inherits Window {
     in-out property <int> parallel-vms: 4;
     in-out property <bool> show-confirm: false;
 
-    // ---- pre-deletion review (a frozen copy of the selection) ----
+    // ---- review before deleting or reverting (a frozen copy of the selection) ----
     in property <[ConfirmRow]> confirm-rows;
     in property <int> confirm-count;
     in property <int> confirm-vm-count;
     in property <int> confirm-vc-count;
     in property <int> confirm-hidden-count;
     in-out property <bool> confirm-reviewed: false;
+    in property <int> confirm-mode: 0;           // 0 = delete, 1 = revert
+    in property <int> confirm-power-off-count;   // revert: running VMs that will end up off
+    in property <int> confirm-power-off-disk-only-count; // ...of those, reverted to a disk-only snapshot
+    in property <int> confirm-disk-only-count;   // revert: VMs whose snapshot leaves them off
+    in-out property <bool> revert-power-on: false; // power those on after reverting
+    in-out property <bool> revert-safety: false; // take a safety snapshot before reverting (opt-in)
+    in property <int> revert-conflict-vms;       // VMs with more than one snapshot selected
 
     // ---- re-authentication after session expiry ----
     in-out property <bool> show-reauth: false;
@@ -968,8 +1010,9 @@ export component AppWindow inherits Window {
     callback invert-visible();
     callback clear-selection();
     callback request-delete();
-    callback confirm-delete();
-    callback cancel-delete();
+    callback request-revert();
+    callback confirm-review();   // the review dialog was confirmed (delete or revert, per confirm-mode)
+    callback cancel-review();
     callback cancel-pending();
     callback clear-finished();
 
@@ -1077,7 +1120,7 @@ export component AppWindow inherits Window {
                 font-weight: 600;
                 text: "Tags could not be loaded from " + root.tag-hidden-vcs + ", so the tag: terms in your search can't be evaluated there. To avoid showing snapshots your tag filter was meant to exclude, snapshots from there are hidden."
                     + (root.tag-blocked-selected > 0
-                        ? " Delete is disabled because " + root.tag-blocked-selected + " selected snapshot(s) come from there."
+                        ? " Delete and revert are disabled because " + root.tag-blocked-selected + " selected snapshot(s) come from there."
                         : "")
                     + " Refresh to retry loading tags, or remove the tag: terms.";
             }
@@ -1224,13 +1267,22 @@ export component AppWindow inherits Window {
             }
         }
 
-        Text {
-            text: "Tip: click a row to toggle it; Shift+click to select a range. Selection is kept while you change the search.";
-            font-size: 11px;
-            opacity: 0.65;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: "Tip: click a row to toggle it; Shift+click to select a range. Selection is kept while you change the search.";
+                font-size: 11px;
+                opacity: 0.65;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.revert-conflict-vms > 0: Text {
+                text: "Revert needs one selected snapshot per VM: " + root.revert-conflict-vms + " VM(s) have more than one.";
+                font-size: 11px;
+                color: #ca5010;
+            }
         }
 
-        // ---------- delete controls ----------
+        // ---------- snapshot actions ----------
         HorizontalLayout {
             spacing: 12px;
             CheckBox {
@@ -1258,6 +1310,11 @@ export component AppWindow inherits Window {
                 clicked => { root.open-create(); }
             }
             Button {
+                text: "Revert to selected…";
+                enabled: root.selected-count > 0 && !root.jobs-running && root.tag-blocked-selected == 0 && root.revert-conflict-vms == 0;
+                clicked => { root.request-revert(); }
+            }
+            Button {
                 text: "Delete selected (" + root.selected-count + ")";
                 primary: true;
                 enabled: root.selected-count > 0 && !root.jobs-running && root.tag-blocked-selected == 0;
@@ -1265,7 +1322,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ---------- deletion progress ----------
+        // ---------- task progress ----------
         if root.jobs.length > 0: Rectangle {
             vertical-stretch: 2;
             min-height: 160px;
@@ -1312,7 +1369,7 @@ export component AppWindow inherits Window {
                                 text: job.action;
                                 vertical-alignment: center;
                                 font-weight: 600;
-                                color: job.action == "Delete" ? #d13438 : #0078d4;
+                                color: job.action == "Delete" ? #d13438 : (job.action == "Revert" ? #ca5010 : #0078d4);
                             }
                             if root.multi-vc: Text { width: 170px; text: job.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
                             Text { width: 220px; text: job.vm; vertical-alignment: center; overflow: elide; }
@@ -1374,8 +1431,14 @@ export component AppWindow inherits Window {
         hidden-count: root.confirm-hidden-count;
         consolidate: root.consolidate;
         reviewed <=> root.confirm-reviewed;
-        confirm => { root.confirm-delete(); }
-        cancel => { root.cancel-delete(); }
+        mode: root.confirm-mode;
+        power-off-count: root.confirm-power-off-count;
+        power-off-disk-only-count: root.confirm-power-off-disk-only-count;
+        disk-only-count: root.confirm-disk-only-count;
+        power-on <=> root.revert-power-on;
+        safety <=> root.revert-safety;
+        confirm => { root.confirm-review(); }
+        cancel => { root.cancel-review(); }
     }
 
     if root.show-create: CreateDialog {

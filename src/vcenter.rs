@@ -35,7 +35,7 @@ use vim_rs::core::pc_retrieve::ObjectRetriever;
 use vim_rs::mo::{Task, VirtualMachine, VirtualMachineSnapshot};
 use vim_rs::types::enums::{TaskInfoStateEnum, VirtualMachinePowerStateEnum};
 use vim_rs::types::struct_enum::StructType;
-use vim_rs::types::structs::{MethodFault, VirtualMachineSnapshotTree};
+use vim_rs::types::structs::{ManagedObjectReference, MethodFault, VirtualMachineSnapshotTree};
 use vim_rs::vim_retrievable;
 
 use crate::tags::{TagClient, TagError, VmTag};
@@ -70,6 +70,9 @@ pub struct SnapshotEntry {
     pub age_days: i64,
     pub depth: i32,
     pub power: String,
+    /// Power state recorded in the snapshot, i.e. what the VM returns to on revert ("Off" for a
+    /// snapshot of a running VM taken without memory).
+    pub snapshot_power: String,
     pub is_current: bool,
     /// False when this vCenter's tags could not be loaded, so `tags` may be incomplete.
     pub tags_loaded: bool,
@@ -130,6 +133,16 @@ pub enum JobOp {
     Remove { snap_id: String, depth: i32, consolidate: bool },
     /// Take a new snapshot of the VM.
     Create { name: String, description: String, memory: bool, quiesce: bool },
+    /// Revert the VM to snapshot `snap_id`, first taking a disk-only snapshot of its current
+    /// state if `safety` is set (the revert is skipped if that fails), and powering it on
+    /// afterwards if `power_on` is set.
+    Revert { snap_id: String, safety: Option<SafetySnapshot>, power_on: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct SafetySnapshot {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug)]
@@ -147,7 +160,7 @@ impl JobSpec {
     fn depth(&self) -> i32 {
         match self.op {
             JobOp::Remove { depth, .. } => depth,
-            JobOp::Create { .. } => 0,
+            JobOp::Create { .. } | JobOp::Revert { .. } => 0,
         }
     }
 }
@@ -765,6 +778,7 @@ fn flatten(node: &VirtualMachineSnapshotTree, depth: i32, vm: &VmCtx, out: &mut 
         age_days,
         depth,
         power: vm.power.to_string(),
+        snapshot_power: power_text(&node.state),
         tags_loaded: true,
         tags: Vec::new(),
         tag_keys: Vec::new(),
@@ -883,55 +897,138 @@ async fn run_batch(
     });
 }
 
-/// Start a job's task on vCenter.
-async fn start_task(client: &Arc<Client>, job: &JobSpec) -> Result<vim_rs::types::structs::ManagedObjectReference, client::Error> {
-    match &job.op {
-        JobOp::Remove { snap_id, consolidate, .. } => {
-            VirtualMachineSnapshot::new(client.clone(), snap_id).remove_snapshot_task(false, Some(*consolidate)).await
+/// One vCenter task within a job. Most jobs are a single step. A revert can be up to three
+/// (safety snapshot, revert, power on); each step only runs if the one before it succeeded.
+enum Step<'a> {
+    Remove { snap_id: &'a str, consolidate: bool },
+    Create { name: &'a str, description: &'a str, memory: bool, quiesce: bool },
+    Revert { snap_id: &'a str },
+    PowerOn,
+}
+
+impl Step<'_> {
+    /// (what failed to start, default progress text)
+    fn text(&self) -> (&'static str, &'static str) {
+        match self {
+            Step::Remove { .. } => ("removal", "Removing snapshot…"),
+            Step::Create { .. } => ("snapshot creation", "Creating snapshot…"),
+            Step::Revert { .. } => ("revert", "Reverting to snapshot…"),
+            Step::PowerOn => ("power-on", "Powering on…"),
         }
-        JobOp::Create { name, description, memory, quiesce } => {
-            let description = Some(description.as_str()).filter(|d| !d.is_empty());
-            VirtualMachine::new(client.clone(), &job.vm_id)
-                .create_snapshot_task(name, description, *memory, *quiesce)
-                .await
+    }
+
+    async fn start(&self, client: &Arc<Client>, vm_id: &str) -> Result<ManagedObjectReference, client::Error> {
+        match self {
+            Step::Remove { snap_id, consolidate } => {
+                VirtualMachineSnapshot::new(client.clone(), snap_id).remove_snapshot_task(false, Some(*consolidate)).await
+            }
+            Step::Create { name, description, memory, quiesce } => {
+                let description = Some(*description).filter(|d| !d.is_empty());
+                VirtualMachine::new(client.clone(), vm_id).create_snapshot_task(name, description, *memory, *quiesce).await
+            }
+            // No host override; the VM returns to the power state recorded in the snapshot.
+            Step::Revert { snap_id } => {
+                VirtualMachineSnapshot::new(client.clone(), snap_id).revert_to_snapshot_task(None, None).await
+            }
+            // No host: vCenter (or DRS) places the VM.
+            Step::PowerOn => VirtualMachine::new(client.clone(), vm_id).power_on_vm_task(None).await,
         }
     }
 }
 
-/// Run one job (remove or create a snapshot) and follow its task to the end. Returns the final
-/// job state.
-async fn run_one(session: &Session, job: &JobSpec, cancel: &AtomicBool, post: Post) -> JobUpdate {
-    let report = |percent: Option<i32>, status: String| {
-        post(UiEvent::Job { job_id: job.job_id, key: job.key.clone(), update: JobUpdate::Progress { percent, status } })
-    };
-    let (verb, running) = match job.op {
-        JobOp::Remove { .. } => ("removal", "Removing snapshot…"),
-        JobOp::Create { .. } => ("snapshot creation", "Creating snapshot…"),
-    };
+fn steps(op: &JobOp) -> Vec<Step<'_>> {
+    match op {
+        JobOp::Remove { snap_id, consolidate, .. } => vec![Step::Remove { snap_id, consolidate: *consolidate }],
+        JobOp::Create { name, description, memory, quiesce } => {
+            vec![Step::Create { name, description, memory: *memory, quiesce: *quiesce }]
+        }
+        JobOp::Revert { snap_id, safety, power_on } => {
+            let mut v = Vec::new();
+            if let Some(s) = safety {
+                // Disk only: a memory snapshot would stun the VM and need as much space as its RAM.
+                v.push(Step::Create { name: &s.name, description: &s.description, memory: false, quiesce: false });
+            }
+            v.push(Step::Revert { snap_id });
+            if *power_on {
+                v.push(Step::PowerOn);
+            }
+            v
+        }
+    }
+}
 
+/// Explain where a multi-step job stopped: `failed` is the step that didn't succeed.
+fn step_context(op: &JobOp, failed: &Step, update: JobUpdate) -> JobUpdate {
+    let context = match (op, failed) {
+        (JobOp::Revert { .. }, Step::Create { .. }) => "Safety snapshot not taken, so the VM was NOT reverted. ",
+        (JobOp::Revert { safety: Some(_), .. }, Step::Revert { .. }) => {
+            "Safety snapshot taken, but the revert did not complete. "
+        }
+        (JobOp::Revert { .. }, Step::PowerOn) => "Reverted, but not powered on. ",
+        _ => return update,
+    };
+    match update {
+        JobUpdate::Failed(m) => JobUpdate::Failed(format!("{context}{m}")),
+        JobUpdate::Unknown(m) => JobUpdate::Unknown(format!("{context}{m}")),
+        other => other,
+    }
+}
+
+/// Run one job (its steps in order) and follow each task to the end. Returns the final job
+/// state.
+async fn run_one(session: &Session, job: &JobSpec, cancel: &AtomicBool, post: Post) -> JobUpdate {
     let Some(mut lease) = session.current().await else {
         return JobUpdate::Failed("Not started: disconnected".into());
     };
+    let steps = steps(&job.op);
+    let n = steps.len();
+    for (i, step) in steps.iter().enumerate() {
+        let prefix = if n > 1 { format!("Step {}/{n}: ", i + 1) } else { String::new() };
+        // Cancelling only stops jobs that haven't started; once the first task is running,
+        // the job sees its remaining steps through.
+        let update = run_step(session, &mut lease, job, step, &prefix, (i == 0).then_some(cancel), post).await;
+        if !matches!(update, JobUpdate::Succeeded) {
+            return step_context(&job.op, step, update);
+        }
+    }
+    JobUpdate::Succeeded
+}
+
+async fn run_step(
+    session: &Session,
+    lease: &mut Lease<Conn>,
+    job: &JobSpec,
+    step: &Step<'_>,
+    prefix: &str,
+    cancel: Option<&AtomicBool>,
+    post: Post,
+) -> JobUpdate {
+    let report = |percent: Option<i32>, status: String| {
+        let status = format!("{prefix}{status}");
+        post(UiEvent::Job { job_id: job.job_id, key: job.key.clone(), update: JobUpdate::Progress { percent, status } })
+    };
+    let (verb, running) = step.text();
 
     // Start the task. A NotAuthenticated fault means vCenter rejected the call before doing
-    // anything, so retrying with a renewed session is safe (and can't create a duplicate).
+    // anything, so retrying with a renewed session is safe (and can't run it twice).
     let task_ref = loop {
-        match start_task(&lease.client, job).await {
+        match step.start(&lease.client, &job.vm_id).await {
             Ok(t) => break t,
             Err(e) if is_not_authenticated(&e) => {
                 report(None, WAITING_FOR_SIGN_IN.into());
                 match session.renew_after(lease.generation).await {
-                    Some(l) => lease = l,
+                    Some(l) => *lease = l,
                     None => return JobUpdate::Failed("Not started: disconnected".into()),
                 }
                 // The user may have cancelled the waiting jobs while the prompt was up.
-                if cancel.load(Ordering::SeqCst) {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                     return JobUpdate::Cancelled;
                 }
             }
             Err(e) => return JobUpdate::Failed(format!("Could not start {verb}: {e}")),
         }
     };
+    report(None, running.into());
 
     // Follow the task. It runs on vCenter regardless of our session, so after a renewal we
     // simply carry on polling it with the new session.
@@ -949,7 +1046,7 @@ async fn run_one(session: &Session, job: &JobSpec, cancel: &AtomicBool, post: Po
                 report(None, WAITING_FOR_SIGN_IN.into());
                 last = None;
                 match session.renew_after(lease.generation).await {
-                    Some(l) => lease = l,
+                    Some(l) => *lease = l,
                     None => return JobUpdate::Unknown("Unknown: disconnected while the task was running. Refresh to check".into()),
                 }
                 continue;
@@ -988,6 +1085,7 @@ async fn run_one(session: &Session, job: &JobSpec, cancel: &AtomicBool, post: Po
         }
     }
 }
+
 
 fn fault_text(fault: &MethodFault) -> String {
     let messages: Vec<String> = fault
@@ -1039,6 +1137,33 @@ mod tests {
             vm_id: vm.into(),
             op: JobOp::Remove { snap_id: format!("snapshot-{id}"), depth, consolidate: true },
         }
+    }
+
+    #[test]
+    fn revert_steps_run_in_order_and_explain_where_they_stopped() {
+        let safety = SafetySnapshot { name: "Before revert".into(), description: "d".into() };
+        let op = JobOp::Revert { snap_id: "snapshot-7".into(), safety: Some(safety), power_on: true };
+        let s = steps(&op);
+        assert!(
+            matches!(
+                s[..],
+                [Step::Create { memory: false, quiesce: false, .. }, Step::Revert { snap_id: "snapshot-7" }, Step::PowerOn]
+            ),
+            "disk-only safety snapshot, then revert, then power on"
+        );
+
+        let JobUpdate::Failed(m) = step_context(&op, &s[0], JobUpdate::Failed("no space".into())) else { panic!() };
+        assert!(m.contains("NOT reverted") && m.ends_with("no space"), "{m}");
+        let JobUpdate::Unknown(m) = step_context(&op, &s[1], JobUpdate::Unknown("lost".into())) else { panic!() };
+        assert!(m.starts_with("Safety snapshot taken"), "{m}");
+        let JobUpdate::Failed(m) = step_context(&op, &s[2], JobUpdate::Failed("no host".into())) else { panic!() };
+        assert!(m.starts_with("Reverted, but not powered on"), "{m}");
+
+        // Plain revert: one step, and its messages pass through unchanged.
+        let op = JobOp::Revert { snap_id: "snapshot-7".into(), safety: None, power_on: false };
+        let s = steps(&op);
+        assert!(matches!(s[..], [Step::Revert { .. }]));
+        assert!(matches!(step_context(&op, &s[0], JobUpdate::Failed("x".into())), JobUpdate::Failed(m) if m == "x"));
     }
 
     #[test]

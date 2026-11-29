@@ -14,7 +14,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use selection::{Filter, Selection};
-use vcenter::{Command, JobOp, JobSpec, JobUpdate, SnapshotEntry, UiEvent, VmEntry};
+use vcenter::{Command, JobOp, JobSpec, JobUpdate, SafetySnapshot, SnapshotEntry, UiEvent, VmEntry};
 
 slint::include_modules!();
 
@@ -57,14 +57,19 @@ struct App {
     /// Every VM (for "Create snapshots"), with its own search and selection.
     vms: RefCell<Selection<VmEntry>>,
     vm_rows: Rc<VecModel<VmRow>>,
-    /// The running (or last) batch creates snapshots rather than deleting them.
-    batch_creates: Cell<bool>,
+    /// What the running (or last) batch does: one of the ACTION_* constants.
+    batch_action: Cell<&'static str>,
 }
 
 const ACTION_DELETE: &str = "Delete";
 const ACTION_CREATE: &str = "Create";
-/// How `power_text` in vcenter.rs shows a powered-on VM.
+const ACTION_REVERT: &str = "Revert";
+/// Modes of the review dialog (`confirm-mode`).
+const REVIEW_DELETE: i32 = 0;
+const REVIEW_REVERT: i32 = 1;
+/// How `power_text` in vcenter.rs shows power states.
 const POWER_ON: &str = "On";
+const POWER_OFF: &str = "Off";
 
 thread_local! {
     static UI: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -302,6 +307,7 @@ impl App {
         w.set_selected_visible_count(list.selected_visible_count() as i32);
         w.set_selected_vm_count(list.selected_vm_count() as i32);
         w.set_tag_blocked_selected(list.tag_blocked_selected() as i32);
+        w.set_revert_conflict_vms(list.revert_conflict_vms() as i32);
     }
 
     fn update_jobs_summary(&self) {
@@ -329,13 +335,16 @@ impl App {
         self.win().set_jobs_summary(parts.join(" • ").into());
     }
 
-    // ---- deletion ----
+    // ---- deleting and reverting (both reviewed first) ----
 
-    /// Freeze the current selection and open the review dialog.
-    fn prepare_confirm(&self) {
-        // The button is disabled in this state; enforce it here too.
-        if self.list.borrow().tag_blocked_selected() > 0 {
-            return;
+    /// Freeze the current selection and open the review dialog for `mode` (delete or revert).
+    fn prepare_confirm(&self, mode: i32) {
+        // The buttons are disabled in these states; enforce them here too.
+        {
+            let list = self.list.borrow();
+            if list.tag_blocked_selected() > 0 || (mode == REVIEW_REVERT && list.revert_conflict_vms() > 0) {
+                return;
+            }
         }
         let review = self.list.borrow().selected_for_review();
         if review.is_empty() {
@@ -344,6 +353,10 @@ impl App {
         let hidden = review.iter().filter(|(_, h)| *h).count();
         let vms = review.iter().map(|(e, _)| (e.vc.as_str(), e.vm_id.as_str())).collect::<HashSet<_>>().len();
         let vcs = review.iter().map(|(e, _)| e.vc.as_str()).collect::<HashSet<_>>().len();
+        let power_off = review.iter().filter(|(e, _)| e.power == POWER_ON && e.snapshot_power != POWER_ON).count();
+        let disk_only = review.iter().filter(|(e, _)| e.snapshot_power == POWER_OFF).count();
+        let power_off_disk_only =
+            review.iter().filter(|(e, _)| e.power == POWER_ON && e.snapshot_power == POWER_OFF).count();
         let rows: Vec<ConfirmRow> = review
             .iter()
             .map(|(e, hidden)| ConfirmRow {
@@ -354,14 +367,22 @@ impl App {
                 age_days: e.age_days.min(i32::MAX as i64) as i32,
                 is_current: e.is_current,
                 hidden: *hidden,
+                power: e.power.as_str().into(),
+                after: e.snapshot_power.as_str().into(),
             })
             .collect();
 
         let w = self.win();
+        w.set_confirm_mode(mode);
         w.set_confirm_count(review.len() as i32);
         w.set_confirm_vm_count(vms as i32);
         w.set_confirm_vc_count(vcs as i32);
         w.set_confirm_hidden_count(hidden as i32);
+        w.set_confirm_power_off_count(power_off as i32);
+        w.set_confirm_power_off_disk_only_count(power_off_disk_only as i32);
+        w.set_confirm_disk_only_count(disk_only as i32);
+        w.set_revert_safety(false);
+        w.set_revert_power_on(false);
         w.set_confirm_reviewed(false);
         self.confirm_rows.set_vec(rows);
         *self.pending.borrow_mut() = review.into_iter().map(|(e, _)| e).collect();
@@ -376,14 +397,20 @@ impl App {
         self.confirm_rows.set_vec(Vec::new());
     }
 
-    fn start_delete(&self) {
+    /// The review dialog was confirmed: run exactly the frozen list it showed.
+    fn start_reviewed(&self) {
         let w = self.win();
         // The button is disabled until the box is ticked; check again here regardless.
         if !w.get_confirm_reviewed() {
             return;
         }
+        let mode = w.get_confirm_mode();
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         self.close_confirm();
+        if mode == REVIEW_REVERT {
+            self.start_revert(pending, w.get_revert_safety(), w.get_revert_power_on());
+            return;
+        }
         let consolidate = w.get_consolidate();
         let jobs = pending
             .iter()
@@ -395,9 +422,34 @@ impl App {
         self.run_jobs(ACTION_DELETE, jobs);
     }
 
+    /// `power_on`: start the VMs whose snapshot leaves them powered off (disk-only snapshots).
+    fn start_revert(&self, pending: Vec<SnapshotEntry>, safety: bool, power_on: bool) {
+        // One snapshot per VM was enforced before the review; a frozen list can't change, but
+        // never send two reverts for the same VM.
+        let mut seen = HashSet::new();
+        if !pending.iter().all(|e| seen.insert((e.vc.as_str(), e.vm_id.as_str()))) {
+            self.win().set_status_text("Not reverted: a VM had more than one snapshot selected.".into());
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let jobs = pending
+            .iter()
+            .map(|e| {
+                let safety = safety.then(|| SafetySnapshot {
+                    name: format!("Before revert {stamp}"),
+                    description: format!("State before reverting to \"{}\" (taken by Snapshot Manager).", e.name),
+                });
+                let power_on = power_on && e.snapshot_power == POWER_OFF;
+                let op = JobOp::Revert { snap_id: e.snap_id.clone(), safety, power_on };
+                (e.vc.clone(), e.key.clone(), e.vm_id.clone(), e.vm_name.clone(), e.name.clone(), op)
+            })
+            .collect();
+        self.run_jobs(ACTION_REVERT, jobs);
+    }
+
     /// Add the jobs to the progress list and start them as one batch.
     /// Each job is (vc, key, vm_id, vm_name, snapshot name, op).
-    fn run_jobs(&self, action: &str, jobs: Vec<(String, String, String, String, String, JobOp)>) {
+    fn run_jobs(&self, action: &'static str, jobs: Vec<(String, String, String, String, String, JobOp)>) {
         if jobs.is_empty() {
             return;
         }
@@ -420,10 +472,14 @@ impl App {
             });
             specs.push(JobSpec { job_id, vc, key, vm_id, op });
         }
-        let creating = action == ACTION_CREATE;
-        self.batch_creates.set(creating);
+        self.batch_action.set(action);
+        let status = match action {
+            ACTION_CREATE => format!("Creating {count} snapshot(s)…"),
+            ACTION_REVERT => format!("Reverting {count} VM(s)…"),
+            _ => format!("Deleting {count} snapshot(s)…"),
+        };
         w.set_jobs_running(true);
-        w.set_status_text(format!("{} {count} snapshot(s)…", if creating { "Creating" } else { "Deleting" }).into());
+        w.set_status_text(status.into());
         self.update_jobs_summary();
         self.send(Command::RunJobs { jobs: specs, parallel_per_vc: w.get_parallel_vms().max(1) as usize });
     }
@@ -703,7 +759,12 @@ impl App {
                         row.indeterminate = false;
                         row.progress = 1.0;
                         removed = row.action == ACTION_DELETE;
-                        row.status = if removed { "Deleted" } else { "Created" }.into();
+                        row.status = match row.action.as_str() {
+                            ACTION_DELETE => "Deleted",
+                            ACTION_REVERT => "Reverted",
+                            _ => "Created",
+                        }
+                        .into();
                     }
                     JobUpdate::Failed(msg) => {
                         row.state = STATE_FAILED;
@@ -731,7 +792,11 @@ impl App {
             }
             UiEvent::BatchFinished { succeeded, failed, unknown, cancelled } => {
                 w.set_jobs_running(false);
-                let done = if self.batch_creates.get() { "created" } else { "deleted" };
+                let done = match self.batch_action.get() {
+                    ACTION_CREATE => "created",
+                    ACTION_REVERT => "reverted",
+                    _ => "deleted",
+                };
                 let mut msg = format!("Finished: {succeeded} {done}");
                 if failed > 0 {
                     msg += &format!(", {failed} failed");
@@ -850,7 +915,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reauth_queue: RefCell::new(VecDeque::new()),
         vms: RefCell::new(Selection::new()),
         vm_rows,
-        batch_creates: Cell::new(false),
+        batch_action: Cell::new(ACTION_DELETE),
     });
     UI.with(|u| *u.borrow_mut() = Some(app.clone()));
 
@@ -946,9 +1011,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         a.list.borrow_mut().clear();
         if a.win().get_only_selected() { a.refilter() } else { a.sync_all_rows() }
     });
-    on!(on_request_delete, |a| a.prepare_confirm());
-    on!(on_confirm_delete, |a| a.start_delete());
-    on!(on_cancel_delete, |a| a.close_confirm());
+    on!(on_request_delete, |a| a.prepare_confirm(REVIEW_DELETE));
+    on!(on_request_revert, |a| a.prepare_confirm(REVIEW_REVERT));
+    on!(on_confirm_review, |a| a.start_reviewed());
+    on!(on_cancel_review, |a| a.close_confirm());
     on!(on_open_create, |a| a.open_create());
     on!(on_cancel_create, |a| a.close_create());
     on!(on_confirm_create, |a| a.start_create());
