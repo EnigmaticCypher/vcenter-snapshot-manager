@@ -1,8 +1,9 @@
 //! Per-user settings, stored as JSON in `%APPDATA%\SnapshotManager\settings.json`.
 //!
-//! Only the vCenter host names are kept, so they don't have to be retyped. Credentials and the
+//! Only the vCenter host names and the snapshot table's column widths are kept. Credentials and the
 //! "accept untrusted certificates" choice are deliberately never stored.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use miniserde::{Deserialize, Serialize, json};
@@ -11,10 +12,15 @@ const DIR_NAME: &str = "SnapshotManager";
 const FILE_NAME: &str = "settings.json";
 const FORMAT_VERSION: u32 = 1;
 
+/// Column widths outside this range (logical pixels) are ignored when loading.
+pub const COLUMN_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 30..=2000;
+
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Normalized vCenter host names, in the order the user gave them.
     pub vcenters: Vec<String>,
+    /// Snapshot table column widths in logical pixels, keyed by column name.
+    pub columns: BTreeMap<String, u32>,
 }
 
 /// On-disk shape. Fields are optional so older/newer files still load.
@@ -22,6 +28,7 @@ pub struct Settings {
 struct FileFormat {
     version: Option<u32>,
     vcenters: Option<Vec<String>>,
+    columns: Option<BTreeMap<String, u32>>,
 }
 
 /// `%APPDATA%\SnapshotManager\settings.json`, or `None` if `%APPDATA%` isn't set.
@@ -60,6 +67,8 @@ impl Settings {
             Ok(f) => {
                 let mut s = Self::default();
                 s.remember(&f.vcenters.unwrap_or_default(), false);
+                s.columns = f.columns.unwrap_or_default();
+                s.columns.retain(|_, w| COLUMN_WIDTH_RANGE.contains(w));
                 s
             }
             Err(_) => {
@@ -73,7 +82,11 @@ impl Settings {
     fn save_to(&self, path: &Path) -> Result<(), String> {
         let dir = path.parent().ok_or("invalid settings path")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-        let body = json::to_string(&FileFormat { version: Some(FORMAT_VERSION), vcenters: Some(self.vcenters.clone()) });
+        let body = json::to_string(&FileFormat {
+            version: Some(FORMAT_VERSION),
+            vcenters: Some(self.vcenters.clone()),
+            columns: Some(self.columns.clone()),
+        });
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, body).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("could not replace {}: {e}", path.display()))
@@ -120,10 +133,14 @@ mod tests {
         let p = scratch("roundtrip");
         let mut s = Settings::default();
         s.remember(&hosts(&["vc1.example.com", "VC2.example.com"]), true);
+        s.columns.insert("vm".into(), 300);
+        s.columns.insert("tags".into(), 5); // out of range: dropped on load
         s.save_to(&p).unwrap();
         assert!(p.exists());
         assert!(!p.with_extension("json.tmp").exists());
-        assert_eq!(Settings::load_from(&p).vcenters, ["vc1.example.com", "vc2.example.com"]);
+        let loaded = Settings::load_from(&p);
+        assert_eq!(loaded.vcenters, ["vc1.example.com", "vc2.example.com"]);
+        assert_eq!(loaded.columns.into_iter().collect::<Vec<_>>(), [("vm".to_string(), 300)]);
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
     }
 

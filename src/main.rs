@@ -149,6 +149,23 @@ impl App {
         }
     }
 
+    /// A column was resized: remember all the widths.
+    fn remember_columns(&self) {
+        let widths = column_widths(&self.win());
+        let mut s = self.settings.borrow_mut();
+        let mut changed = false;
+        for (name, w) in widths {
+            let w = w.round().max(0.0) as u32;
+            if s.columns.insert(name.to_string(), w) != Some(w) {
+                changed = true;
+            }
+        }
+        if changed && let Err(e) = s.save() {
+            log::warn!("could not save settings: {e}");
+            self.win().set_status_text(format!("Couldn't save the column widths: {e}").into());
+        }
+    }
+
     /// All hosts from the last Connect click have answered: close the dialog, or show what failed.
     fn finish_connect_if_done(&self) {
         if !self.connecting.borrow().is_empty() {
@@ -588,6 +605,36 @@ impl App {
 /// e.g. `0.1.1-8c3564f` (`-dirty` appended when built with uncommitted changes).
 const BUILD_ID: &str = concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH"));
 
+/// The snapshot table's resizable columns, by the names used in the settings file.
+fn column_widths(w: &AppWindow) -> [(&'static str, f32); 7] {
+    [
+        ("vcenter", w.get_col_vc()),
+        ("vm", w.get_col_vm()),
+        ("snapshot", w.get_col_snap()),
+        ("created", w.get_col_created()),
+        ("age", w.get_col_age()),
+        ("power", w.get_col_power()),
+        ("tags", w.get_col_tags()),
+    ]
+}
+
+/// Restore remembered column widths; columns with no saved width keep their defaults.
+fn apply_column_widths(w: &AppWindow, s: &settings::Settings) {
+    for (name, &px) in &s.columns {
+        let px = px as f32;
+        match name.as_str() {
+            "vcenter" => w.set_col_vc(px),
+            "vm" => w.set_col_vm(px),
+            "snapshot" => w.set_col_snap(px),
+            "created" => w.set_col_created(px),
+            "age" => w.set_col_age(px),
+            "power" => w.set_col_power(px),
+            "tags" => w.set_col_tags(px),
+            _ => {} // unknown (e.g. from a newer version): kept in the file, ignored here
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Used by build-debug.ps1 to name the copied executable.
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -623,6 +670,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Pre-fill the remembered vCenters; VCENTER_HOST still overrides them when set.
     let settings = settings::Settings::load();
     window.set_host(settings.hosts_field().into());
+    apply_column_widths(&window, &settings);
     if let Ok(h) = std::env::var("VCENTER_HOST") {
         window.set_host(h.into());
     }
@@ -722,6 +770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(l);
         a.refilter();
     });
+    on!(on_columns_resized, |a| a.remember_columns());
     on!(on_row_clicked, |a, row, shift| {
         let changed = a.list.borrow_mut().click(row as usize, shift);
         a.sync_rows(changed);

@@ -58,19 +58,53 @@ component HeaderCell inherits Rectangle {
     in property <int> column;
     in property <int> sort-column;
     in property <bool> sort-ascending;
+    // Resizing: drag the grip on the right edge. `size` is the column width the parent binds
+    // to; `resized` fires when the drag ends (so the width can be saved).
+    in property <bool> resizable: false;
+    in-out property <length> size: 100px;
+    in property <length> min-size: 40px;
+    in property <length> max-size: 2000px;
     callback clicked(int);
+    callback resized();
     ta := TouchArea {
         clicked => { root.clicked(root.column); }
     }
     background: ta.has-hover ? Palette.alternate-background : transparent;
     HorizontalLayout {
         padding-left: 4px;
-        padding-right: 4px;
+        padding-right: root.resizable ? 8px : 4px;
         Text {
             text: root.text + (root.sort-column == root.column ? (root.sort-ascending ? "  ▲" : "  ▼") : "");
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
+        }
+    }
+    if root.resizable: Rectangle {
+        x: parent.width - self.width;
+        width: 7px;
+        height: parent.height;
+        Rectangle {
+            x: parent.width - 2px;
+            y: 6px;
+            width: grip.has-hover || grip.pressed ? 2px : 1px;
+            height: parent.height - 12px;
+            background: grip.has-hover || grip.pressed ? Palette.accent-background : Palette.border;
+        }
+        grip := TouchArea {
+            mouse-cursor: col-resize;
+            // The grip moves with the column edge, so each move adds the offset from where it
+            // was grabbed.
+            moved => {
+                if (self.pressed) {
+                    root.size = max(root.min-size, min(root.max-size, root.size + self.mouse-x - self.pressed-x));
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    root.resized();
+                }
+            }
         }
     }
 }
@@ -578,6 +612,14 @@ export component AppWindow inherits Window {
     in-out property <bool> only-selected: false;
     in property <int> sort-column: 0;
     in property <bool> sort-ascending: true;
+    // Snapshot table column widths (Description takes the rest). Saved via columns-resized.
+    in-out property <length> col-vc: 170px;
+    in-out property <length> col-vm: 220px;
+    in-out property <length> col-snap: 260px;
+    in-out property <length> col-created: 150px;
+    in-out property <length> col-age: 70px;
+    in-out property <length> col-power: 90px;
+    in-out property <length> col-tags: 180px;
 
     // ---- deletion ----
     in property <[JobRow]> jobs;
@@ -615,6 +657,7 @@ export component AppWindow inherits Window {
     callback refresh();
     callback filter-changed();
     callback sort-by(int);
+    callback columns-resized();
     callback row-clicked(int, bool);   // index into visible rows, shift held
     callback select-visible();
     callback deselect-visible();
@@ -800,14 +843,17 @@ export component AppWindow inherits Window {
                         padding-right: 8px;
                         spacing: 6px;
                         Rectangle { width: 22px; }
-                        if root.multi-vc: HeaderCell { width: 170px; text: "vCenter"; column: 7; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 220px; text: "Virtual machine"; column: 0; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 260px; text: "Snapshot"; column: 1; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 150px; text: "Created"; column: 2; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 70px; text: "Age (d)"; column: 3; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 90px; text: "VM power"; column: 4; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 180px; text: root.tags-unavailable ? (root.multi-vc ? "Tags (incomplete)" : "Tags (unavailable)") : "Tags"; column: 6; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { horizontal-stretch: 1; text: "Description"; column: 5; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        // Each resizable column may only grow into the Description column's
+                        // spare room (keeping it at least 120px), so widening never pushes the
+                        // table wider than the window.
+                        if root.multi-vc: HeaderCell { width: root.col-vc; resizable: true; size <=> root.col-vc; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "vCenter"; column: 7; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-vm; resizable: true; size <=> root.col-vm; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Virtual machine"; column: 0; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-snap; resizable: true; size <=> root.col-snap; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Snapshot"; column: 1; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-created; resizable: true; size <=> root.col-created; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Created"; column: 2; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-age; resizable: true; size <=> root.col-age; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Age (d)"; column: 3; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-power; resizable: true; size <=> root.col-power; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "VM power"; column: 4; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-tags; resizable: true; size <=> root.col-tags; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: root.tags-unavailable ? (root.multi-vc ? "Tags (incomplete)" : "Tags (unavailable)") : "Tags"; column: 6; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        desc-cell := HeaderCell { horizontal-stretch: 1; text: "Description"; column: 5; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
                     }
                 }
                 Rectangle { height: 1px; background: Palette.border; }
@@ -846,10 +892,10 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 SelectBox { checked: row.selected; }
                             }
-                            if root.multi-vc: Text { width: 170px; text: row.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
-                            Text { width: 220px; text: row.vm; vertical-alignment: center; overflow: elide; }
+                            if root.multi-vc: Text { width: root.col-vc; text: row.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
+                            Text { width: root.col-vm; text: row.vm; vertical-alignment: center; overflow: elide; }
                             HorizontalLayout {
-                                width: 260px;
+                                width: root.col-snap;
                                 Rectangle { width: min(row.depth, 8) * 14px; }
                                 Text {
                                     text: (row.depth > 0 ? "└ " : "") + row.name + (row.is-current ? "  (current)" : "");
@@ -858,15 +904,15 @@ export component AppWindow inherits Window {
                                     font-weight: row.is-current ? 600 : 400;
                                 }
                             }
-                            Text { width: 150px; text: row.created; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.col-created; text: row.created; vertical-alignment: center; overflow: elide; }
                             Text {
-                                width: 70px;
+                                width: root.col-age;
                                 text: row.age-days;
                                 vertical-alignment: center;
                                 color: row.age-days >= 30 ? #d13438 : (row.age-days >= 7 ? #ca5010 : Palette.foreground);
                             }
-                            Text { width: 90px; text: row.power; vertical-alignment: center; overflow: elide; }
-                            Text { width: 180px; text: row.tags; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.col-power; text: row.power; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.col-tags; text: row.tags; vertical-alignment: center; overflow: elide; }
                             Text { horizontal-stretch: 1; text: row.description; vertical-alignment: center; overflow: elide; opacity: 0.85; }
                         }
                     }
