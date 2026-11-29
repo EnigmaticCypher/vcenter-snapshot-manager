@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod selection;
+mod settings;
 mod tags;
 mod vcenter;
 
@@ -45,6 +46,12 @@ struct App {
     /// Hosts from the last Connect click that haven't answered yet, and the failures so far.
     connecting: RefCell<HashSet<String>>,
     connect_errors: RefCell<Vec<(String, String)>>,
+    /// The last Connect click: every host typed, which ones connected, and whether it came from
+    /// the login page (the typed list replaces the remembered one) or "Add vCenter" (appended).
+    connect_batch: RefCell<Vec<String>>,
+    connect_succeeded: RefCell<Vec<String>>,
+    connect_replaces: Cell<bool>,
+    settings: RefCell<settings::Settings>,
     /// vCenters waiting for the user to sign in again, (host, user). The front one is shown.
     reauth_queue: RefCell<VecDeque<(String, String)>>,
 }
@@ -120,6 +127,28 @@ impl App {
         w.set_tags_unavailable(self.connections.iter().any(|c| c.state == CONN_READY && !c.tags_ok));
     }
 
+    /// Save the hosts from the last Connect click, if at least one of them connected (so a
+    /// mistyped attempt that reaches nothing doesn't overwrite a good list).
+    /// - Login page: the typed list (including hosts that failed this time, e.g. one that is
+    ///   temporarily down) replaces the remembered list, so editing the field is how to forget one.
+    /// - "Add vCenter": the hosts that connected are added to the list.
+    fn remember_hosts(&self) {
+        let succeeded = std::mem::take(&mut *self.connect_succeeded.borrow_mut());
+        let batch = std::mem::take(&mut *self.connect_batch.borrow_mut());
+        if succeeded.is_empty() {
+            return;
+        }
+        let replace = self.connect_replaces.get();
+        let hosts = if replace { batch } else { succeeded };
+        let mut s = self.settings.borrow_mut();
+        if s.remember(&hosts, replace)
+            && let Err(e) = s.save()
+        {
+            log::warn!("could not save settings: {e}");
+            self.win().set_status_text(format!("Couldn't save the vCenter list: {e}").into());
+        }
+    }
+
     /// All hosts from the last Connect click have answered: close the dialog, or show what failed.
     fn finish_connect_if_done(&self) {
         if !self.connecting.borrow().is_empty() {
@@ -127,6 +156,7 @@ impl App {
         }
         let w = self.win();
         w.set_connecting(false);
+        self.remember_hosts();
         let errors = std::mem::take(&mut *self.connect_errors.borrow_mut());
         if errors.is_empty() {
             w.set_password("".into());
@@ -380,6 +410,8 @@ impl App {
         w.set_page(0);
         w.set_deleting(false);
         w.set_status_text("".into());
+        // Offer the remembered vCenters again for the next sign-in.
+        w.set_host(self.settings.borrow().hosts_field().into());
         self.list.borrow_mut().entries.clear();
         self.list.borrow_mut().selected.clear();
         self.rows.set_vec(Vec::new());
@@ -394,6 +426,7 @@ impl App {
         match ev {
             UiEvent::Connected { host, insecure } => {
                 self.connecting.borrow_mut().remove(&host);
+                self.connect_succeeded.borrow_mut().push(host.clone());
                 if self.conn_index(&host).is_none() {
                     self.connections.push(ConnectionRow {
                         host: host.as_str().into(),
@@ -587,6 +620,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_confirm_rows(ModelRc::from(confirm_rows.clone()));
     window.set_connections(ModelRc::from(connections.clone()));
 
+    // Pre-fill the remembered vCenters; VCENTER_HOST still overrides them when set.
+    let settings = settings::Settings::load();
+    window.set_host(settings.hosts_field().into());
     if let Ok(h) = std::env::var("VCENTER_HOST") {
         window.set_host(h.into());
     }
@@ -607,6 +643,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         connections,
         connecting: RefCell::new(HashSet::new()),
         connect_errors: RefCell::new(Vec::new()),
+        connect_batch: RefCell::new(Vec::new()),
+        connect_succeeded: RefCell::new(Vec::new()),
+        connect_replaces: Cell::new(false),
+        settings: RefCell::new(settings),
         reauth_queue: RefCell::new(VecDeque::new()),
     });
     UI.with(|u| *u.borrow_mut() = Some(app.clone()));
@@ -632,6 +672,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         w.set_connecting(true);
         w.set_login_error("".into());
         a.connect_errors.borrow_mut().clear();
+        a.connect_succeeded.borrow_mut().clear();
+        *a.connect_batch.borrow_mut() = hosts.clone();
+        a.connect_replaces.set(w.get_page() == 0);
         *a.connecting.borrow_mut() = hosts.iter().cloned().collect();
         let (user, password, insecure) = (w.get_username().to_string(), w.get_password().to_string(), w.get_insecure());
         for host in hosts {
