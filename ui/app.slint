@@ -2,6 +2,7 @@ import { Button, CheckBox, LineEdit, ListView, ProgressIndicator, SpinBox, Palet
 
 export struct SnapshotRow {
     id: string,
+    vc: string,
     vm: string,
     name: string,
     description: string,
@@ -16,12 +17,24 @@ export struct SnapshotRow {
 
 // state: 0 = waiting, 1 = running, 2 = succeeded, 3 = failed, 4 = cancelled, 5 = unknown
 export struct JobRow {
+    vc: string,
     vm: string,
     name: string,
     progress: float,
     indeterminate: bool,
     status: string,
     state: int,
+}
+
+// One connected vCenter. state: 0 = loading, 1 = ready, 2 = load failed
+export struct ConnectionRow {
+    host: string,
+    state: int,
+    expired: bool,      // session expired, waiting for sign-in
+    unverified: bool,   // certificate checks disabled
+    tags-ok: bool,
+    count: int,         // snapshots loaded
+    message: string,    // last load error / tag warning (tooltip-ish detail)
 }
 
 component SelectBox inherits Rectangle {
@@ -45,14 +58,21 @@ component HeaderCell inherits Rectangle {
     in property <int> column;
     in property <int> sort-column;
     in property <bool> sort-ascending;
+    // Resizing: drag the grip on the right edge. `size` is the column width the parent binds
+    // to; `resized` fires when the drag ends (so the width can be saved).
+    in property <bool> resizable: false;
+    in-out property <length> size: 100px;
+    in property <length> min-size: 40px;
+    in property <length> max-size: 2000px;
     callback clicked(int);
+    callback resized();
     ta := TouchArea {
         clicked => { root.clicked(root.column); }
     }
     background: ta.has-hover ? Palette.alternate-background : transparent;
     HorizontalLayout {
         padding-left: 4px;
-        padding-right: 4px;
+        padding-right: root.resizable ? 8px : 4px;
         Text {
             text: root.text + (root.sort-column == root.column ? (root.sort-ascending ? "  ▲" : "  ▼") : "");
             font-weight: 600;
@@ -60,10 +80,130 @@ component HeaderCell inherits Rectangle {
             overflow: elide;
         }
     }
+    if root.resizable: Rectangle {
+        x: parent.width - self.width;
+        width: 7px;
+        height: parent.height;
+        Rectangle {
+            x: parent.width - 2px;
+            y: 6px;
+            width: grip.has-hover || grip.pressed ? 2px : 1px;
+            height: parent.height - 12px;
+            background: grip.has-hover || grip.pressed ? Palette.accent-background : Palette.border;
+        }
+        grip := TouchArea {
+            mouse-cursor: col-resize;
+            // The grip moves with the column edge, so each move adds the offset from where it
+            // was grabbed.
+            moved => {
+                if (self.pressed) {
+                    root.size = max(root.min-size, min(root.max-size, root.size + self.mouse-x - self.pressed-x));
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    root.resized();
+                }
+            }
+        }
+    }
+}
+
+// Small text button used inside connection chips.
+component ChipButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: label.preferred-width + 10px;
+    height: 20px;
+    border-radius: 3px;
+    background: ta.has-hover && root.enabled ? Palette.alternate-background : transparent;
+    opacity: root.enabled ? 1.0 : 0.4;
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    label := Text {
+        text: root.text;
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+    height: 18px;
+    width: badge-text.preferred-width + 10px;
+    border-radius: 3px;
+    badge-text := Text {
+        text: root.text;
+        color: white;
+        font-size: 10px;
+        font-weight: 700;
+    }
+}
+
+component ConnectionChip inherits Rectangle {
+    in property <ConnectionRow> conn;
+    in property <bool> busy; // deletions running: no disconnecting
+    callback refresh();
+    callback disconnect();
+
+    height: 28px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.conn.expired ? #ca5010 : (root.conn.state == 2 ? #d13438 : Palette.border);
+    background: Palette.alternate-background;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 4px;
+        spacing: 6px;
+        alignment: start;
+        Text {
+            text: root.conn.host;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            vertical-alignment: center;
+            font-size: 11px;
+            opacity: 0.8;
+            text: root.conn.state == 0 ? "loading…" : (root.conn.state == 2 ? "load failed" : root.conn.count + " snapshot(s)");
+        }
+        if root.conn.expired: VerticalLayout {
+            alignment: center;
+            Badge { text: "Session expired"; background: #ca5010; }
+        }
+        if root.conn.unverified: VerticalLayout {
+            alignment: center;
+            Badge { text: "Cert NOT verified"; background: #d13438; }
+        }
+        if !root.conn.tags-ok && root.conn.state == 1: VerticalLayout {
+            alignment: center;
+            Badge { text: "No tags"; background: #ca5010; }
+        }
+        VerticalLayout {
+            alignment: center;
+            ChipButton {
+                text: "Refresh";
+                enabled: root.conn.state != 0;
+                clicked => { root.refresh(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ChipButton {
+                text: "Disconnect";
+                enabled: !root.busy;
+                clicked => { root.disconnect(); }
+            }
+        }
+    }
 }
 
 // One line of the pre-deletion review list. `hidden` = not shown by the current search/filter.
 export struct ConfirmRow {
+    vc: string,
     vm: string,
     name: string,
     created: string,
@@ -76,6 +216,7 @@ component ConfirmDialog inherits Rectangle {
     in property <[ConfirmRow]> items;
     in property <int> snapshot-count;
     in property <int> vm-count;
+    in property <int> vc-count;
     in property <int> hidden-count;
     in property <bool> consolidate;
     in-out property <bool> reviewed;
@@ -86,7 +227,7 @@ component ConfirmDialog inherits Rectangle {
     TouchArea { } // swallow clicks behind the dialog
 
     Rectangle {
-        width: min(root.width - 48px, 1000px);
+        width: min(root.width - 48px, 1100px);
         height: min(root.height - 48px, 720px);
         background: Palette.background;
         border-radius: 8px;
@@ -105,8 +246,24 @@ component ConfirmDialog inherits Rectangle {
             }
             Text {
                 wrap: word-wrap;
-                text: "The following " + root.snapshot-count + " snapshot(s) on " + root.vm-count + " virtual machine(s) will be permanently deleted. Only the snapshots listed here will be removed."
+                text: "The following " + root.snapshot-count + " snapshot(s) on " + root.vm-count + " virtual machine(s)"
+                    + (root.vc-count > 1 ? " across " + root.vc-count + " vCenters" : "")
+                    + " will be permanently deleted. Only the snapshots listed here will be removed."
                     + (root.consolidate ? " Disks will be consolidated after removal." : " Disk consolidation is DISABLED.");
+            }
+            if root.vc-count > 1: Rectangle {
+                background: #0078d4.with-alpha(0.12);
+                border-color: #0078d4;
+                border-width: 1px;
+                border-radius: 4px;
+                height: multi-text.preferred-height + 16px;
+                multi-text := Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    wrap: word-wrap;
+                    font-weight: 600;
+                    text: "This deletion spans " + root.vc-count + " vCenters. Check the vCenter column: snapshots are listed grouped by vCenter.";
+                }
             }
             if root.hidden-count > 0: Rectangle {
                 background: #ca5010.with-alpha(0.15);
@@ -139,7 +296,8 @@ component ConfirmDialog inherits Rectangle {
                             padding-right: 8px;
                             spacing: 8px;
                             Text { width: 44px; text: "#"; font-weight: 600; vertical-alignment: center; }
-                            Text { width: 260px; text: "Virtual machine"; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 200px; text: "vCenter"; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 230px; text: "Virtual machine"; font-weight: 600; vertical-alignment: center; }
                             Text { horizontal-stretch: 1; text: "Snapshot"; font-weight: 600; vertical-alignment: center; }
                             Text { width: 140px; text: "Created"; font-weight: 600; vertical-alignment: center; }
                             Text { width: 60px; text: "Age (d)"; font-weight: 600; vertical-alignment: center; }
@@ -157,7 +315,8 @@ component ConfirmDialog inherits Rectangle {
                                 padding-right: 8px;
                                 spacing: 8px;
                                 Text { width: 44px; text: i + 1; vertical-alignment: center; opacity: 0.7; }
-                                Text { width: 260px; text: item.vm; vertical-alignment: center; overflow: elide; }
+                                Text { width: 200px; text: item.vc; vertical-alignment: center; overflow: elide; }
+                                Text { width: 230px; text: item.vm; vertical-alignment: center; overflow: elide; }
                                 Text {
                                     horizontal-stretch: 1;
                                     text: item.name + (item.is-current ? "  (current)" : "");
@@ -207,9 +366,10 @@ component ConfirmDialog inherits Rectangle {
 }
 
 // Shown when vCenter reports the session is no longer authenticated (e.g. it reached the
-// maximum session lifetime). Operations in the app pause until the user signs in again.
+// maximum session lifetime). Operations on that vCenter pause until the user signs in again.
 component ReauthDialog inherits Rectangle {
     in property <string> host;
+    in property <int> queued; // further vCenters waiting for sign-in after this one
     in-out property <string> username;
     in-out property <string> password;
     in property <bool> busy;
@@ -240,9 +400,19 @@ component ReauthDialog inherits Rectangle {
                 font-weight: 700;
             }
             Text {
+                text: root.host;
+                font-weight: 600;
+            }
+            Text {
                 wrap: word-wrap;
-                text: "vCenter " + root.host + " no longer accepts this session (it may have reached its maximum lifetime). Sign in again to continue."
+                text: "This vCenter no longer accepts the session (it may have reached its maximum lifetime). Sign in again to continue."
                     + (root.deleting ? " Removals already running on vCenter carry on; waiting ones resume after you sign in." : "");
+            }
+            if root.queued > 0: Text {
+                wrap: word-wrap;
+                font-size: 11px;
+                opacity: 0.8;
+                text: root.queued + " other vCenter(s) also need you to sign in again; they will be asked next.";
             }
             Text { text: "Username"; }
             LineEdit {
@@ -285,7 +455,7 @@ component ReauthDialog inherits Rectangle {
                 }
             }
             if root.deleting: Text {
-                text: "Disconnecting stops waiting removals. Ones already running on vCenter still finish, but their result won't be shown here.";
+                text: "Disconnecting this vCenter stops its waiting removals. Ones already running on it still finish, but their result won't be shown here. Other vCenters are not affected.";
                 wrap: word-wrap;
                 font-size: 11px;
                 opacity: 0.75;
@@ -295,6 +465,8 @@ component ReauthDialog inherits Rectangle {
 }
 
 component LoginPage inherits Rectangle {
+    in property <string> title: "vCenter Snapshot Manager";
+    in property <bool> cancellable: false;
     in-out property <string> host;
     in-out property <string> username;
     in-out property <string> password;
@@ -303,14 +475,15 @@ component LoginPage inherits Rectangle {
     in property <bool> busy;
     in property <string> error;
     callback connect();
+    callback cancel();
 
     VerticalLayout {
         alignment: center;
         HorizontalLayout {
             alignment: center;
             Rectangle {
-                width: 420px;
-                background: Palette.alternate-background;
+                width: 460px;
+                background: root.cancellable ? Palette.background : Palette.alternate-background;
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Palette.border;
@@ -319,22 +492,28 @@ component LoginPage inherits Rectangle {
                     padding: 24px;
                     spacing: 10px;
                     Text {
-                        text: "vCenter Snapshot Manager";
+                        text: root.title;
                         font-size: 20px;
                         font-weight: 700;
                     }
                     Text {
-                        text: "Connect to a vCenter Server to list and remove VM snapshots.";
+                        text: "Connect to one or more vCenter Servers to list and remove VM snapshots.";
                         wrap: word-wrap;
                         opacity: 0.8;
                     }
                     Rectangle { height: 6px; }
-                    Text { text: "vCenter server"; }
+                    Text { text: "vCenter server(s)"; }
                     LineEdit {
                         text <=> root.host;
-                        placeholder-text: "vcenter.example.com";
+                        placeholder-text: "vcenter1.example.com, vcenter2.example.com";
                         enabled: !root.busy;
                         accepted => { root.connect(); }
+                    }
+                    Text {
+                        text: "Separate several servers with commas. The same credentials and certificate setting are used for each.";
+                        wrap: word-wrap;
+                        font-size: 11px;
+                        opacity: 0.7;
                     }
                     Text { text: "Username"; }
                     LineEdit {
@@ -369,9 +548,17 @@ component LoginPage inherits Rectangle {
                     HorizontalLayout {
                         alignment: end;
                         spacing: 10px;
-                        if root.busy: ProgressIndicator {
-                            width: 120px;
-                            indeterminate: true;
+                        if root.busy: VerticalLayout {
+                            alignment: center;
+                            ProgressIndicator {
+                                width: 120px;
+                                indeterminate: true;
+                            }
+                        }
+                        if root.cancellable: Button {
+                            text: "Cancel";
+                            enabled: !root.busy;
+                            clicked => { root.cancel(); }
                         }
                         Button {
                             text: root.busy ? "Connecting…" : "Connect";
@@ -387,7 +574,8 @@ component LoginPage inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "vCenter Snapshot Manager";
+    in property <string> title-suffix; // build id, debug builds only
+    title: "vCenter Snapshot Manager" + root.title-suffix;
     preferred-width: 1280px;
     preferred-height: 820px;
     min-width: 900px;
@@ -402,16 +590,18 @@ export component AppWindow inherits Window {
     in-out property <bool> insecure: false;
     in property <bool> connecting;
     in property <string> login-error;
-    in property <string> connected-to;
-    in property <bool> connection-unverified; // connected with certificate checks disabled
+    in property <[ConnectionRow]> connections;
+    in-out property <bool> show-add: false; // "Add vCenter" dialog
+    property <bool> multi-vc: root.connections.length > 1;
 
     // ---- snapshot list ----
     in property <[SnapshotRow]> rows;
     in property <bool> loading;
     in property <string> status-text;
-    in property <bool> tags-unavailable;
-    in property <bool> tag-filter-blocked;       // tag: terms used while tags are unavailable
-    in property <bool> plain-terms-without-tags; // plain terms used while tags are unavailable
+    in property <bool> tags-unavailable;         // at least one vCenter has no tags
+    in property <string> tag-hidden-vcs;         // tag: terms used; these vCenters are hidden
+    in property <int> tag-blocked-selected;      // selected snapshots from those vCenters
+    in property <string> plain-untagged-vcs;     // plain terms used; these vCenters have no tags
     in property <int> total-count;
     in property <int> visible-count;
     in property <int> selected-count;
@@ -422,6 +612,14 @@ export component AppWindow inherits Window {
     in-out property <bool> only-selected: false;
     in property <int> sort-column: 0;
     in property <bool> sort-ascending: true;
+    // Snapshot table column widths (Description takes the rest). Saved via columns-resized.
+    in-out property <length> col-vc: 170px;
+    in-out property <length> col-vm: 220px;
+    in-out property <length> col-snap: 260px;
+    in-out property <length> col-created: 150px;
+    in-out property <length> col-age: 70px;
+    in-out property <length> col-power: 90px;
+    in-out property <length> col-tags: 180px;
 
     // ---- deletion ----
     in property <[JobRow]> jobs;
@@ -435,23 +633,31 @@ export component AppWindow inherits Window {
     in property <[ConfirmRow]> confirm-rows;
     in property <int> confirm-count;
     in property <int> confirm-vm-count;
+    in property <int> confirm-vc-count;
     in property <int> confirm-hidden-count;
     in-out property <bool> confirm-reviewed: false;
 
     // ---- re-authentication after session expiry ----
     in-out property <bool> show-reauth: false;
+    in property <string> reauth-host;
+    in property <int> reauth-queued;
     in-out property <string> reauth-user;
     in-out property <string> reauth-password;
     in property <bool> reauth-busy;
     in property <string> reauth-error;
 
     callback connect();
+    callback add-vcenter();
+    callback cancel-add();
     callback reauth();
     callback reauth-disconnect();
-    callback disconnect();
+    callback disconnect-host(string);
+    callback refresh-host(string);
+    callback disconnect-all();
     callback refresh();
     callback filter-changed();
     callback sort-by(int);
+    callback columns-resized();
     callback row-clicked(int, bool);   // index into visible rows, shift held
     callback select-visible();
     callback deselect-visible();
@@ -483,24 +689,9 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 alignment: center;
                 Text {
-                    text: "Snapshots — " + root.connected-to;
+                    text: "Snapshots";
                     font-size: 18px;
                     font-weight: 700;
-                }
-            }
-            if root.connection-unverified: VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    height: 22px;
-                    width: badge.preferred-width + 16px;
-                    border-radius: 4px;
-                    background: #d13438;
-                    badge := Text {
-                        text: "Certificate NOT verified";
-                        color: white;
-                        font-size: 11px;
-                        font-weight: 700;
-                    }
                 }
             }
             if root.loading: VerticalLayout {
@@ -512,14 +703,30 @@ export component AppWindow inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
             Button {
-                text: "Refresh";
+                text: "Add vCenter…";
+                clicked => { root.add-vcenter(); }
+            }
+            Button {
+                text: root.multi-vc ? "Refresh all" : "Refresh";
                 enabled: !root.loading;
                 clicked => { root.refresh(); }
             }
             Button {
-                text: "Disconnect";
+                text: root.multi-vc ? "Disconnect all" : "Disconnect";
                 enabled: !root.deleting;
-                clicked => { root.disconnect(); }
+                clicked => { root.disconnect-all(); }
+            }
+        }
+
+        // ---------- connections ----------
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for c in root.connections: ConnectionChip {
+                conn: c;
+                busy: root.deleting;
+                refresh => { root.refresh-host(c.host); }
+                disconnect => { root.disconnect-host(c.host); }
             }
         }
 
@@ -529,7 +736,9 @@ export component AppWindow inherits Window {
             LineEdit {
                 horizontal-stretch: 1;
                 text <=> root.search-text;
-                placeholder-text: "Search VM, snapshot, description or tag…   tag:lab.linux   tag:\"with spaces\"   -exclude   (all terms must match)";
+                placeholder-text: root.multi-vc
+                    ? "Search VM, snapshot, description or tag…   tag:lab.linux   vc:prod   -exclude   (all terms must match)"
+                    : "Search VM, snapshot, description or tag…   tag:lab.linux   tag:\"with spaces\"   -exclude   (all terms must match)";
                 edited => { root.filter-changed(); }
             }
             VerticalLayout {
@@ -551,7 +760,7 @@ export component AppWindow inherits Window {
         }
 
         // ---------- tag availability warnings ----------
-        if root.tag-filter-blocked: Rectangle {
+        if root.tag-hidden-vcs != "": Rectangle {
             background: #d13438.with-alpha(0.15);
             border-color: #d13438;
             border-width: 1px;
@@ -562,10 +771,14 @@ export component AppWindow inherits Window {
                 width: parent.width - 20px;
                 wrap: word-wrap;
                 font-weight: 600;
-                text: "Tags could not be loaded, so the tag: terms in your search can't be evaluated. To avoid showing snapshots your tag filter was meant to exclude, no snapshots are listed and Delete is disabled. Click Refresh to retry loading tags, or remove the tag: terms.";
+                text: "Tags could not be loaded from " + root.tag-hidden-vcs + ", so the tag: terms in your search can't be evaluated there. To avoid showing snapshots your tag filter was meant to exclude, snapshots from there are hidden."
+                    + (root.tag-blocked-selected > 0
+                        ? " Delete is disabled because " + root.tag-blocked-selected + " selected snapshot(s) come from there."
+                        : "")
+                    + " Refresh to retry loading tags, or remove the tag: terms.";
             }
         }
-        if !root.tag-filter-blocked && root.plain-terms-without-tags: Rectangle {
+        if root.tag-hidden-vcs == "" && root.plain-untagged-vcs != "": Rectangle {
             background: #ca5010.with-alpha(0.15);
             border-color: #ca5010;
             border-width: 1px;
@@ -575,7 +788,7 @@ export component AppWindow inherits Window {
                 x: 10px;
                 width: parent.width - 20px;
                 wrap: word-wrap;
-                text: "Tags are unavailable: search terms currently match only VM names, snapshot names and descriptions, not tags.";
+                text: "Tags are unavailable from " + root.plain-untagged-vcs + ": there, search terms match only VM names, snapshot names and descriptions, not tags.";
             }
         }
 
@@ -630,13 +843,17 @@ export component AppWindow inherits Window {
                         padding-right: 8px;
                         spacing: 6px;
                         Rectangle { width: 22px; }
-                        HeaderCell { width: 220px; text: "Virtual machine"; column: 0; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 260px; text: "Snapshot"; column: 1; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 150px; text: "Created"; column: 2; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 70px; text: "Age (d)"; column: 3; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 90px; text: "VM power"; column: 4; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { width: 180px; text: root.tags-unavailable ? "Tags (unavailable)" : "Tags"; column: 6; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
-                        HeaderCell { horizontal-stretch: 1; text: "Description"; column: 5; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        // Each resizable column may only grow into the Description column's
+                        // spare room (keeping it at least 120px), so widening never pushes the
+                        // table wider than the window.
+                        if root.multi-vc: HeaderCell { width: root.col-vc; resizable: true; size <=> root.col-vc; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "vCenter"; column: 7; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-vm; resizable: true; size <=> root.col-vm; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Virtual machine"; column: 0; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-snap; resizable: true; size <=> root.col-snap; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Snapshot"; column: 1; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-created; resizable: true; size <=> root.col-created; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Created"; column: 2; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-age; resizable: true; size <=> root.col-age; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "Age (d)"; column: 3; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-power; resizable: true; size <=> root.col-power; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: "VM power"; column: 4; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: root.col-tags; resizable: true; size <=> root.col-tags; max-size: self.size + max(0px, desc-cell.width - 120px); resized => { root.columns-resized(); } text: root.tags-unavailable ? (root.multi-vc ? "Tags (incomplete)" : "Tags (unavailable)") : "Tags"; column: 6; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        desc-cell := HeaderCell { horizontal-stretch: 1; text: "Description"; column: 5; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
                     }
                 }
                 Rectangle { height: 1px; background: Palette.border; }
@@ -644,8 +861,8 @@ export component AppWindow inherits Window {
                 if root.rows.length == 0: Rectangle {
                     vertical-stretch: 1;
                     Text {
-                        text: root.loading ? "Loading snapshots…"
-                            : root.tag-filter-blocked ? "Hidden: the tag filter can't be applied because tags are unavailable."
+                        text: root.loading && root.total-count == 0 ? "Loading snapshots…"
+                            : root.tag-hidden-vcs != "" ? "No snapshots shown: some are hidden because the tag filter can't be applied where tags are unavailable."
                             : (root.total-count == 0 ? "No snapshots found." : "No snapshots match the current filter.");
                         opacity: 0.7;
                     }
@@ -675,9 +892,10 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 SelectBox { checked: row.selected; }
                             }
-                            Text { width: 220px; text: row.vm; vertical-alignment: center; overflow: elide; }
+                            if root.multi-vc: Text { width: root.col-vc; text: row.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
+                            Text { width: root.col-vm; text: row.vm; vertical-alignment: center; overflow: elide; }
                             HorizontalLayout {
-                                width: 260px;
+                                width: root.col-snap;
                                 Rectangle { width: min(row.depth, 8) * 14px; }
                                 Text {
                                     text: (row.depth > 0 ? "└ " : "") + row.name + (row.is-current ? "  (current)" : "");
@@ -686,15 +904,15 @@ export component AppWindow inherits Window {
                                     font-weight: row.is-current ? 600 : 400;
                                 }
                             }
-                            Text { width: 150px; text: row.created; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.col-created; text: row.created; vertical-alignment: center; overflow: elide; }
                             Text {
-                                width: 70px;
+                                width: root.col-age;
                                 text: row.age-days;
                                 vertical-alignment: center;
                                 color: row.age-days >= 30 ? #d13438 : (row.age-days >= 7 ? #ca5010 : Palette.foreground);
                             }
-                            Text { width: 90px; text: row.power; vertical-alignment: center; overflow: elide; }
-                            Text { width: 180px; text: row.tags; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.col-power; text: row.power; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.col-tags; text: row.tags; vertical-alignment: center; overflow: elide; }
                             Text { horizontal-stretch: 1; text: row.description; vertical-alignment: center; overflow: elide; opacity: 0.85; }
                         }
                     }
@@ -717,7 +935,7 @@ export component AppWindow inherits Window {
             }
             VerticalLayout {
                 alignment: center;
-                Text { text: "Parallel VMs:"; }
+                Text { text: root.multi-vc ? "Parallel VMs per vCenter:" : "Parallel VMs:"; }
             }
             SpinBox {
                 width: 90px;
@@ -733,7 +951,7 @@ export component AppWindow inherits Window {
             Button {
                 text: "Delete selected (" + root.selected-count + ")";
                 primary: true;
-                enabled: root.selected-count > 0 && !root.deleting && !root.loading && !root.tag-filter-blocked;
+                enabled: root.selected-count > 0 && !root.deleting && root.tag-blocked-selected == 0;
                 clicked => { root.request-delete(); }
             }
         }
@@ -780,6 +998,7 @@ export component AppWindow inherits Window {
                             padding-left: 10px;
                             padding-right: 10px;
                             spacing: 10px;
+                            if root.multi-vc: Text { width: 170px; text: job.vc; vertical-alignment: center; overflow: elide; opacity: 0.85; }
                             Text { width: 220px; text: job.vm; vertical-alignment: center; overflow: elide; }
                             Text { width: 240px; text: job.name; vertical-alignment: center; overflow: elide; }
                             VerticalLayout {
@@ -810,12 +1029,32 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.show-add: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000088;
+        TouchArea { } // swallow clicks behind the dialog
+        LoginPage {
+            title: "Add vCenter";
+            cancellable: true;
+            host <=> root.host;
+            username <=> root.username;
+            password <=> root.password;
+            insecure <=> root.insecure;
+            busy: root.connecting;
+            error: root.login-error;
+            connect => { root.connect(); }
+            cancel => { root.cancel-add(); }
+        }
+    }
+
     if root.show-confirm: ConfirmDialog {
         width: 100%;
         height: 100%;
         items: root.confirm-rows;
         snapshot-count: root.confirm-count;
         vm-count: root.confirm-vm-count;
+        vc-count: root.confirm-vc-count;
         hidden-count: root.confirm-hidden-count;
         consolidate: root.consolidate;
         reviewed <=> root.confirm-reviewed;
@@ -826,7 +1065,8 @@ export component AppWindow inherits Window {
     if root.show-reauth: ReauthDialog {
         width: 100%;
         height: 100%;
-        host: root.connected-to;
+        host: root.reauth-host;
+        queued: root.reauth-queued;
         username <=> root.reauth-user;
         password <=> root.reauth-password;
         busy: root.reauth-busy;
