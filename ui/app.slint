@@ -1,0 +1,838 @@
+import { Button, CheckBox, LineEdit, ListView, ProgressIndicator, SpinBox, Palette, ScrollView } from "std-widgets.slint";
+
+export struct SnapshotRow {
+    id: string,
+    vm: string,
+    name: string,
+    description: string,
+    created: string,
+    age-days: int,
+    depth: int,
+    power: string,
+    tags: string,
+    is-current: bool,
+    selected: bool,
+}
+
+// state: 0 = waiting, 1 = running, 2 = succeeded, 3 = failed, 4 = cancelled, 5 = unknown
+export struct JobRow {
+    vm: string,
+    name: string,
+    progress: float,
+    indeterminate: bool,
+    status: string,
+    state: int,
+}
+
+component SelectBox inherits Rectangle {
+    in property <bool> checked;
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: root.checked ? Palette.accent-background : Palette.border;
+    background: root.checked ? Palette.accent-background : Palette.control-background;
+    if root.checked: Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 1px;
+        background: Palette.accent-foreground;
+    }
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> text;
+    in property <int> column;
+    in property <int> sort-column;
+    in property <bool> sort-ascending;
+    callback clicked(int);
+    ta := TouchArea {
+        clicked => { root.clicked(root.column); }
+    }
+    background: ta.has-hover ? Palette.alternate-background : transparent;
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        Text {
+            text: root.text + (root.sort-column == root.column ? (root.sort-ascending ? "  ▲" : "  ▼") : "");
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// One line of the pre-deletion review list. `hidden` = not shown by the current search/filter.
+export struct ConfirmRow {
+    vm: string,
+    name: string,
+    created: string,
+    age-days: int,
+    is-current: bool,
+    hidden: bool,
+}
+
+component ConfirmDialog inherits Rectangle {
+    in property <[ConfirmRow]> items;
+    in property <int> snapshot-count;
+    in property <int> vm-count;
+    in property <int> hidden-count;
+    in property <bool> consolidate;
+    in-out property <bool> reviewed;
+    callback confirm();
+    callback cancel();
+
+    background: #00000088;
+    TouchArea { } // swallow clicks behind the dialog
+
+    Rectangle {
+        width: min(root.width - 48px, 1000px);
+        height: min(root.height - 48px, 720px);
+        background: Palette.background;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000066;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: "Review snapshots to delete";
+                font-size: 18px;
+                font-weight: 700;
+            }
+            Text {
+                wrap: word-wrap;
+                text: "The following " + root.snapshot-count + " snapshot(s) on " + root.vm-count + " virtual machine(s) will be permanently deleted. Only the snapshots listed here will be removed."
+                    + (root.consolidate ? " Disks will be consolidated after removal." : " Disk consolidation is DISABLED.");
+            }
+            if root.hidden-count > 0: Rectangle {
+                background: #ca5010.with-alpha(0.15);
+                border-color: #ca5010;
+                border-width: 1px;
+                border-radius: 4px;
+                height: hidden-text.preferred-height + 16px;
+                hidden-text := Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    wrap: word-wrap;
+                    font-weight: 600;
+                    text: "Warning: " + root.hidden-count + " of these snapshot(s) are NOT shown in the main list because of your current search or filter. They are marked \"Hidden\" below. Review them carefully.";
+                }
+            }
+
+            // ---- the list ----
+            Rectangle {
+                vertical-stretch: 1;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 4px;
+                clip: true;
+                VerticalLayout {
+                    Rectangle {
+                        height: 28px;
+                        background: Palette.alternate-background;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text { width: 44px; text: "#"; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 260px; text: "Virtual machine"; font-weight: 600; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: "Snapshot"; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 140px; text: "Created"; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 60px; text: "Age (d)"; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 64px; text: ""; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.border; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for item[i] in root.items: Rectangle {
+                            height: 26px;
+                            background: item.hidden ? #ca5010.with-alpha(0.12) : (mod(i, 2) == 1 ? Palette.alternate-background.with-alpha(0.4) : transparent);
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                Text { width: 44px; text: i + 1; vertical-alignment: center; opacity: 0.7; }
+                                Text { width: 260px; text: item.vm; vertical-alignment: center; overflow: elide; }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: item.name + (item.is-current ? "  (current)" : "");
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text { width: 140px; text: item.created; vertical-alignment: center; overflow: elide; }
+                                Text { width: 60px; text: item.age-days; vertical-alignment: center; }
+                                Text {
+                                    width: 64px;
+                                    text: item.hidden ? "Hidden" : "";
+                                    color: #ca5010;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: "This cannot be undone.";
+                color: #d13438;
+                font-weight: 600;
+            }
+            CheckBox {
+                text: "I have reviewed the list above and want to delete these " + root.snapshot-count + " snapshot(s)";
+                checked <=> root.reviewed;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+                Button {
+                    text: "Delete " + root.snapshot-count + " snapshot(s)";
+                    primary: true;
+                    enabled: root.reviewed;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+// Shown when vCenter reports the session is no longer authenticated (e.g. it reached the
+// maximum session lifetime). Operations in the app pause until the user signs in again.
+component ReauthDialog inherits Rectangle {
+    in property <string> host;
+    in-out property <string> username;
+    in-out property <string> password;
+    in property <bool> busy;
+    in property <string> error;
+    in property <bool> deleting;
+    callback submit();
+    callback disconnect();
+
+    background: #00000088;
+    TouchArea { } // swallow clicks behind the dialog
+
+    Rectangle {
+        width: min(root.width - 48px, 460px);
+        height: layout.preferred-height;
+        background: Palette.background;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000066;
+
+        layout := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            Text {
+                text: "Session expired";
+                font-size: 18px;
+                font-weight: 700;
+            }
+            Text {
+                wrap: word-wrap;
+                text: "vCenter " + root.host + " no longer accepts this session (it may have reached its maximum lifetime). Sign in again to continue."
+                    + (root.deleting ? " Removals already running on vCenter carry on; waiting ones resume after you sign in." : "");
+            }
+            Text { text: "Username"; }
+            LineEdit {
+                text <=> root.username;
+                enabled: !root.busy;
+                accepted => { root.submit(); }
+            }
+            Text { text: "Password"; }
+            LineEdit {
+                text <=> root.password;
+                input-type: InputType.password;
+                enabled: !root.busy;
+                accepted => { root.submit(); }
+            }
+            if root.error != "": Text {
+                text: root.error;
+                color: #d13438;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    ProgressIndicator {
+                        width: 100px;
+                        indeterminate: true;
+                    }
+                }
+                Button {
+                    text: "Disconnect";
+                    enabled: !root.busy;
+                    clicked => { root.disconnect(); }
+                }
+                Button {
+                    text: root.busy ? "Signing in…" : "Sign in";
+                    primary: true;
+                    enabled: !root.busy && root.username != "" && root.password != "";
+                    clicked => { root.submit(); }
+                }
+            }
+            if root.deleting: Text {
+                text: "Disconnecting stops waiting removals. Ones already running on vCenter still finish, but their result won't be shown here.";
+                wrap: word-wrap;
+                font-size: 11px;
+                opacity: 0.75;
+            }
+        }
+    }
+}
+
+component LoginPage inherits Rectangle {
+    in-out property <string> host;
+    in-out property <string> username;
+    in-out property <string> password;
+    // Certificate verification is ON by default; this must be opted into explicitly.
+    in-out property <bool> insecure: false;
+    in property <bool> busy;
+    in property <string> error;
+    callback connect();
+
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 420px;
+                background: Palette.alternate-background;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 10px;
+                    Text {
+                        text: "vCenter Snapshot Manager";
+                        font-size: 20px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Connect to a vCenter Server to list and remove VM snapshots.";
+                        wrap: word-wrap;
+                        opacity: 0.8;
+                    }
+                    Rectangle { height: 6px; }
+                    Text { text: "vCenter server"; }
+                    LineEdit {
+                        text <=> root.host;
+                        placeholder-text: "vcenter.example.com";
+                        enabled: !root.busy;
+                        accepted => { root.connect(); }
+                    }
+                    Text { text: "Username"; }
+                    LineEdit {
+                        text <=> root.username;
+                        placeholder-text: "administrator@vsphere.local";
+                        enabled: !root.busy;
+                        accepted => { root.connect(); }
+                    }
+                    Text { text: "Password"; }
+                    LineEdit {
+                        text <=> root.password;
+                        input-type: InputType.password;
+                        enabled: !root.busy;
+                        accepted => { root.connect(); }
+                    }
+                    CheckBox {
+                        text: "Accept untrusted / self-signed certificates (insecure)";
+                        checked <=> root.insecure;
+                        enabled: !root.busy;
+                    }
+                    if root.insecure: Text {
+                        text: "Warning: the server's identity will NOT be verified. Anyone able to intercept the connection could impersonate vCenter and capture your password. Prefer importing the vCenter root CA into the Windows certificate store instead.";
+                        color: #ca5010;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                    }
+                    if root.error != "": Text {
+                        text: root.error;
+                        color: #d13438;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+                        if root.busy: ProgressIndicator {
+                            width: 120px;
+                            indeterminate: true;
+                        }
+                        Button {
+                            text: root.busy ? "Connecting…" : "Connect";
+                            primary: true;
+                            enabled: !root.busy && root.host != "" && root.username != "";
+                            clicked => { root.connect(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "vCenter Snapshot Manager";
+    preferred-width: 1280px;
+    preferred-height: 820px;
+    min-width: 900px;
+    min-height: 600px;
+    background: Palette.background;
+
+    // ---- navigation / connection ----
+    in property <int> page: 0; // 0 = login, 1 = main
+    in-out property <string> host;
+    in-out property <string> username;
+    in-out property <string> password;
+    in-out property <bool> insecure: false;
+    in property <bool> connecting;
+    in property <string> login-error;
+    in property <string> connected-to;
+    in property <bool> connection-unverified; // connected with certificate checks disabled
+
+    // ---- snapshot list ----
+    in property <[SnapshotRow]> rows;
+    in property <bool> loading;
+    in property <string> status-text;
+    in property <bool> tags-unavailable;
+    in property <bool> tag-filter-blocked;       // tag: terms used while tags are unavailable
+    in property <bool> plain-terms-without-tags; // plain terms used while tags are unavailable
+    in property <int> total-count;
+    in property <int> visible-count;
+    in property <int> selected-count;
+    in property <int> selected-visible-count;
+    in property <int> selected-vm-count;
+    in-out property <string> search-text;
+    in-out property <int> min-age-days: 0;
+    in-out property <bool> only-selected: false;
+    in property <int> sort-column: 0;
+    in property <bool> sort-ascending: true;
+
+    // ---- deletion ----
+    in property <[JobRow]> jobs;
+    in property <bool> deleting;
+    in property <string> jobs-summary;
+    in-out property <bool> consolidate: true;
+    in-out property <int> parallel-vms: 4;
+    in-out property <bool> show-confirm: false;
+
+    // ---- pre-deletion review (a frozen copy of the selection) ----
+    in property <[ConfirmRow]> confirm-rows;
+    in property <int> confirm-count;
+    in property <int> confirm-vm-count;
+    in property <int> confirm-hidden-count;
+    in-out property <bool> confirm-reviewed: false;
+
+    // ---- re-authentication after session expiry ----
+    in-out property <bool> show-reauth: false;
+    in-out property <string> reauth-user;
+    in-out property <string> reauth-password;
+    in property <bool> reauth-busy;
+    in property <string> reauth-error;
+
+    callback connect();
+    callback reauth();
+    callback reauth-disconnect();
+    callback disconnect();
+    callback refresh();
+    callback filter-changed();
+    callback sort-by(int);
+    callback row-clicked(int, bool);   // index into visible rows, shift held
+    callback select-visible();
+    callback deselect-visible();
+    callback invert-visible();
+    callback clear-selection();
+    callback request-delete();
+    callback confirm-delete();
+    callback cancel-delete();
+    callback cancel-pending();
+    callback clear-finished();
+
+    if root.page == 0: LoginPage {
+        host <=> root.host;
+        username <=> root.username;
+        password <=> root.password;
+        insecure <=> root.insecure;
+        busy: root.connecting;
+        error: root.login-error;
+        connect => { root.connect(); }
+    }
+
+    if root.page == 1: VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // ---------- header ----------
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Snapshots — " + root.connected-to;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+            }
+            if root.connection-unverified: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 22px;
+                    width: badge.preferred-width + 16px;
+                    border-radius: 4px;
+                    background: #d13438;
+                    badge := Text {
+                        text: "Certificate NOT verified";
+                        color: white;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                }
+            }
+            if root.loading: VerticalLayout {
+                alignment: center;
+                ProgressIndicator {
+                    width: 120px;
+                    indeterminate: true;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Refresh";
+                enabled: !root.loading;
+                clicked => { root.refresh(); }
+            }
+            Button {
+                text: "Disconnect";
+                enabled: !root.deleting;
+                clicked => { root.disconnect(); }
+            }
+        }
+
+        // ---------- filter bar ----------
+        HorizontalLayout {
+            spacing: 10px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.search-text;
+                placeholder-text: "Search VM, snapshot, description or tag…   tag:lab.linux   tag:\"with spaces\"   -exclude   (all terms must match)";
+                edited => { root.filter-changed(); }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text { text: "Older than (days):"; }
+            }
+            SpinBox {
+                width: 110px;
+                minimum: 0;
+                maximum: 36500;
+                value <=> root.min-age-days;
+                edited => { root.filter-changed(); }
+            }
+            CheckBox {
+                text: "Selected only";
+                checked <=> root.only-selected;
+                toggled => { root.filter-changed(); }
+            }
+        }
+
+        // ---------- tag availability warnings ----------
+        if root.tag-filter-blocked: Rectangle {
+            background: #d13438.with-alpha(0.15);
+            border-color: #d13438;
+            border-width: 1px;
+            border-radius: 4px;
+            height: blocked-text.preferred-height + 16px;
+            blocked-text := Text {
+                x: 10px;
+                width: parent.width - 20px;
+                wrap: word-wrap;
+                font-weight: 600;
+                text: "Tags could not be loaded, so the tag: terms in your search can't be evaluated. To avoid showing snapshots your tag filter was meant to exclude, no snapshots are listed and Delete is disabled. Click Refresh to retry loading tags, or remove the tag: terms.";
+            }
+        }
+        if !root.tag-filter-blocked && root.plain-terms-without-tags: Rectangle {
+            background: #ca5010.with-alpha(0.15);
+            border-color: #ca5010;
+            border-width: 1px;
+            border-radius: 4px;
+            height: plain-text.preferred-height + 12px;
+            plain-text := Text {
+                x: 10px;
+                width: parent.width - 20px;
+                wrap: word-wrap;
+                text: "Tags are unavailable: search terms currently match only VM names, snapshot names and descriptions, not tags.";
+            }
+        }
+
+        // ---------- selection bar ----------
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Select all shown (" + root.visible-count + ")";
+                enabled: root.visible-count > 0;
+                clicked => { root.select-visible(); }
+            }
+            Button {
+                text: "Deselect shown";
+                enabled: root.selected-visible-count > 0;
+                clicked => { root.deselect-visible(); }
+            }
+            Button {
+                text: "Invert shown";
+                enabled: root.visible-count > 0;
+                clicked => { root.invert-visible(); }
+            }
+            Button {
+                text: "Clear selection";
+                enabled: root.selected-count > 0;
+                clicked => { root.clear-selection(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Showing " + root.visible-count + " of " + root.total-count + " • " + root.selected-count + " selected (" + root.selected-vm-count + " VMs)";
+                    opacity: 0.85;
+                }
+            }
+        }
+
+        // ---------- table ----------
+        Rectangle {
+            vertical-stretch: 3;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 4px;
+            clip: true;
+
+            VerticalLayout {
+                // header
+                Rectangle {
+                    height: 30px;
+                    background: Palette.alternate-background;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        Rectangle { width: 22px; }
+                        HeaderCell { width: 220px; text: "Virtual machine"; column: 0; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: 260px; text: "Snapshot"; column: 1; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: 150px; text: "Created"; column: 2; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: 70px; text: "Age (d)"; column: 3; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: 90px; text: "VM power"; column: 4; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { width: 180px; text: root.tags-unavailable ? "Tags (unavailable)" : "Tags"; column: 6; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                        HeaderCell { horizontal-stretch: 1; text: "Description"; column: 5; sort-column: root.sort-column; sort-ascending: root.sort-ascending; clicked(c) => { root.sort-by(c); } }
+                    }
+                }
+                Rectangle { height: 1px; background: Palette.border; }
+
+                if root.rows.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: root.loading ? "Loading snapshots…"
+                            : root.tag-filter-blocked ? "Hidden: the tag filter can't be applied because tags are unavailable."
+                            : (root.total-count == 0 ? "No snapshots found." : "No snapshots match the current filter.");
+                        opacity: 0.7;
+                    }
+                }
+
+                if root.rows.length > 0: ListView {
+                    vertical-stretch: 1;
+                    for row[i] in root.rows: Rectangle {
+                        height: 28px;
+                        background: row.selected ? Palette.selection-background.with-alpha(0.35)
+                            : (ta.has-hover ? Palette.alternate-background : (mod(i, 2) == 1 ? Palette.alternate-background.with-alpha(0.4) : transparent));
+
+                        ta := TouchArea {
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                    root.row-clicked(i, e.modifiers.shift);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                width: 22px;
+                                alignment: center;
+                                SelectBox { checked: row.selected; }
+                            }
+                            Text { width: 220px; text: row.vm; vertical-alignment: center; overflow: elide; }
+                            HorizontalLayout {
+                                width: 260px;
+                                Rectangle { width: min(row.depth, 8) * 14px; }
+                                Text {
+                                    text: (row.depth > 0 ? "└ " : "") + row.name + (row.is-current ? "  (current)" : "");
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    font-weight: row.is-current ? 600 : 400;
+                                }
+                            }
+                            Text { width: 150px; text: row.created; vertical-alignment: center; overflow: elide; }
+                            Text {
+                                width: 70px;
+                                text: row.age-days;
+                                vertical-alignment: center;
+                                color: row.age-days >= 30 ? #d13438 : (row.age-days >= 7 ? #ca5010 : Palette.foreground);
+                            }
+                            Text { width: 90px; text: row.power; vertical-alignment: center; overflow: elide; }
+                            Text { width: 180px; text: row.tags; vertical-alignment: center; overflow: elide; }
+                            Text { horizontal-stretch: 1; text: row.description; vertical-alignment: center; overflow: elide; opacity: 0.85; }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: "Tip: click a row to toggle it; Shift+click to select a range. Selection is kept while you change the search.";
+            font-size: 11px;
+            opacity: 0.65;
+        }
+
+        // ---------- delete controls ----------
+        HorizontalLayout {
+            spacing: 12px;
+            CheckBox {
+                text: "Consolidate disks after removal";
+                checked <=> root.consolidate;
+            }
+            VerticalLayout {
+                alignment: center;
+                Text { text: "Parallel VMs:"; }
+            }
+            SpinBox {
+                width: 90px;
+                minimum: 1;
+                maximum: 32;
+                value <=> root.parallel-vms;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Text { text: root.status-text; opacity: 0.85; overflow: elide; }
+            }
+            Button {
+                text: "Delete selected (" + root.selected-count + ")";
+                primary: true;
+                enabled: root.selected-count > 0 && !root.deleting && !root.loading && !root.tag-filter-blocked;
+                clicked => { root.request-delete(); }
+            }
+        }
+
+        // ---------- deletion progress ----------
+        if root.jobs.length > 0: Rectangle {
+            vertical-stretch: 2;
+            min-height: 160px;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 4px;
+            clip: true;
+
+            VerticalLayout {
+                Rectangle {
+                    height: 32px;
+                    background: Palette.alternate-background;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 6px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: "Deletions — " + root.jobs-summary; font-weight: 600; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "Cancel waiting";
+                            enabled: root.deleting;
+                            clicked => { root.cancel-pending(); }
+                        }
+                        Button {
+                            text: "Clear finished";
+                            clicked => { root.clear-finished(); }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Palette.border; }
+                ListView {
+                    vertical-stretch: 1;
+                    for job in root.jobs: Rectangle {
+                        height: 34px;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            Text { width: 220px; text: job.vm; vertical-alignment: center; overflow: elide; }
+                            Text { width: 240px; text: job.name; vertical-alignment: center; overflow: elide; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                ProgressIndicator {
+                                    progress: job.progress;
+                                    indeterminate: job.indeterminate;
+                                }
+                            }
+                            Text {
+                                width: 70px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                text: job.indeterminate ? "" : (Math.round(job.progress * 100) + "%");
+                            }
+                            Text {
+                                width: 260px;
+                                text: job.status;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                color: job.state == 2 ? #107c10 : (job.state == 3 ? #d13438 : (job.state == 4 ? #8a8886 : (job.state == 5 ? #ca5010 : Palette.foreground)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.show-confirm: ConfirmDialog {
+        width: 100%;
+        height: 100%;
+        items: root.confirm-rows;
+        snapshot-count: root.confirm-count;
+        vm-count: root.confirm-vm-count;
+        hidden-count: root.confirm-hidden-count;
+        consolidate: root.consolidate;
+        reviewed <=> root.confirm-reviewed;
+        confirm => { root.confirm-delete(); }
+        cancel => { root.cancel-delete(); }
+    }
+
+    if root.show-reauth: ReauthDialog {
+        width: 100%;
+        height: 100%;
+        host: root.connected-to;
+        username <=> root.reauth-user;
+        password <=> root.reauth-password;
+        busy: root.reauth-busy;
+        error: root.reauth-error;
+        deleting: root.deleting;
+        submit => { root.reauth(); }
+        disconnect => { root.reauth-disconnect(); }
+    }
+}

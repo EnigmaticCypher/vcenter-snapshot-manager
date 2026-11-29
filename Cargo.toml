@@ -1,0 +1,46 @@
+[package]
+name = "SnapshotManager"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "snapshot-manager"
+path = "src/main.rs"
+
+[dependencies]
+# Slint with ONLY the winit backend + CPU software renderer compiled in.
+# No femtovg/skia (OpenGL/Vulkan/D3D) renderers are built, so the app never
+# tries to use a GPU — suitable for VMware guests without 3D acceleration.
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "accessibility",
+    "backend-winit",
+    "renderer-software",
+] }
+vim_rs = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+miniserde = "0.1"
+# Same reqwest/TLS stack vim_rs uses (rustls + Windows certificate store); used for the
+# vSphere Automation REST API (tags), which is not part of the VIM API that vim_rs covers.
+reqwest = "0.13"
+log = "0.4"
+env_logger = "0.11"
+
+[build-dependencies]
+slint-build = "1.19"
+
+# vim_rs is a huge generated crate (the whole vSphere API). Building it with debug info needs
+# far more RAM than a typical 8 GB VM has, so skip debug info for dependencies in dev builds.
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.vim_rs]
+debug = false
+codegen-units = 16
+
+[profile.release]
+lto = "thin"
+strip = true
